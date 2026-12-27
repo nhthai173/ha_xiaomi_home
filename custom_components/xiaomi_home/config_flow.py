@@ -1176,7 +1176,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             # Check token
             if not await self._miot_client.refresh_oauth_info_async():
                 # Check network
-                if (not self._miot_client.oauth_reauth_required
+                if (not self._miot_client.oauth_reauth_available
                     or not await self._miot_network.get_network_status_async()):
                     raise AbortFlow(
                         reason='network_connect_error',

@@ -555,6 +555,28 @@ class MIoTClient:
     def oauth_reauth_required(self) -> bool:
         return self._auth_rejected_token is not None
 
+    @staticmethod
+    def __auth_expiry(auth_info: dict) -> float:
+        expires_at = auth_info.get('expires_at')
+        if isinstance(expires_at, (int, float)):
+            return expires_at
+        expires_ts = auth_info.get('expires_ts', 0)
+        expires_in = auth_info.get('expires_in', 0)
+        # Legacy files kept a conservative 0.7 threshold.
+        return (expires_ts if isinstance(expires_ts, (int, float)) else 0) + (
+            expires_in * (1 - TOKEN_EXPIRES_TS_RATIO)
+            if isinstance(expires_in, (int, float)) else 0)
+
+    @property
+    def oauth_reauth_available(self) -> bool:
+        """Allow explicit reauth for an expired or rejected stored grant."""
+        if self.oauth_reauth_required:
+            return True
+        auth_info = (self._user_config or {}).get('auth_info')
+        return (self._auth_pending is None
+                and isinstance(auth_info, dict)
+                and self.__auth_expiry(auth_info) <= time.time())
+
     @final
     def __on_http_unauthorized(self) -> None:
         """Refresh once for a current access token rejected by the API."""
@@ -710,14 +732,7 @@ class MIoTClient:
                 # a 401, revoked grant or uncertain completed rotation.
                 if isinstance(auth_info, dict) and isinstance(
                         auth_info.get('expires_ts'), (int, float)):
-                    expires_at = auth_info.get('expires_at')
-                    if not isinstance(expires_at, (int, float)):
-                        # Older persisted grants used the same 0.7 threshold.
-                        expires_in = auth_info.get('expires_in', 0)
-                        expires_at = auth_info['expires_ts'] + (
-                            expires_in * (1 - TOKEN_EXPIRES_TS_RATIO)
-                            if isinstance(expires_in, (int, float)) else 0)
-                    remaining = expires_at - time.time()
+                    remaining = self.__auth_expiry(auth_info) - time.time()
                     self._cloud_auth_ready = (
                         not recovering and not self._auth_force_refresh
                         and self._auth_pending is None
@@ -732,8 +747,11 @@ class MIoTClient:
                 # Do not include credentials, request URL or response body.
                 _LOGGER.warning(
                     'OAuth refresh failed (%s, %s); retry in %ss; '
-                    'existing_access_usable=%s', self._cloud_server,
-                    type(err).__name__, delay, self._cloud_auth_ready)
+                    'existing_access_usable=%s http_status=%s provider_code=%s',
+                    self._cloud_server, type(err).__name__, delay,
+                    self._cloud_auth_ready,
+                    err.http_status if isinstance(err, MIoTOauthError) else None,
+                    err.provider_code if isinstance(err, MIoTOauthError) else None)
             return self._cloud_auth_ready
 
     async def __refresh_auth_timer_async(self) -> None:

@@ -99,7 +99,15 @@ class MIoTError(Exception):
 
 
 class MIoTOauthError(MIoTError):
-    ...
+    """OAuth failure with optional non-secret transport diagnostics."""
+
+    def __init__(
+        self, message: Any, code: MIoTErrorCode = MIoTErrorCode.CODE_UNKNOWN,
+        *, http_status: int | None = None, provider_code: int | None = None
+    ) -> None:
+        super().__init__(message, code)
+        self.http_status = http_status
+        self.provider_code = provider_code
 
 
 class MIoTHttpError(MIoTError):

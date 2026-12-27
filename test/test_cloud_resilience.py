@@ -177,7 +177,8 @@ async def test_lan_fallback_keeps_original_keys_and_no_coroutines(client):
     assert all('fut' not in item for item in client._refresh_props_list.values())
 
 
-@pytest.mark.parametrize('status,body', [(200, {'code': 96009}), (401, {})])
+@pytest.mark.parametrize('status,body', [(200, {'code': 96009}),
+                                            (200, {'code': '96009'}), (401, {})])
 async def test_oauth_unauthorized_is_typed(status, body):
     from miot.miot_cloud import MIoTOauthClient
     from miot.miot_error import MIoTOauthError, MIoTErrorCode
@@ -631,3 +632,65 @@ async def test_refresh_retry_budget_still_bounded_for_real_failures(client):
         assert client._refresh_props_timer is None
     finally:
         await http.deinit_async()
+
+
+async def test_expired_grant_allows_interactive_reauth_on_unknown_error(client):
+    from miot.miot_error import MIoTOauthError
+    old = make_token('old', expired=True)
+    old['expires_at'] = int(time.time()) - 1
+    client._test_state['auth_info'] = old
+    client._user_config['auth_info'] = old
+    client._oauth.refresh_access_token_async.side_effect = MIoTOauthError('unknown')
+    assert not await client.refresh_oauth_info_async()
+    assert not client.oauth_reauth_required
+    assert client.oauth_reauth_available
+    assert client._test_state['auth_info'] == old
+
+
+async def test_actual_expiry_not_proactive_threshold_controls_manual_reauth(client):
+    old = make_token('old', expired=True)
+    old['expires_at'] = int(time.time()) + 600
+    client._user_config['auth_info'] = old
+    assert not client.oauth_reauth_available
+    old.pop('expires_at')
+    old['expires_in'] = 3600
+    assert not client.oauth_reauth_available
+    old['expires_ts'] = int(time.time()) - 1500
+    assert client.oauth_reauth_available
+
+
+async def test_numeric_oauth_diagnostics_without_provider_message(client, caplog):
+    from miot.miot_cloud import MIoTOauthClient
+    from miot.miot_error import MIoTOauthError
+    oauth = MIoTOauthClient('123', 'http://localhost', 'cn', 'uuid')
+    try:
+        oauth._session.get = AsyncMock(return_value=SimpleNamespace(
+            status=200, text=AsyncMock(return_value=json.dumps(
+                {'code': '12345', 'message': 'fake-sensitive-payload'})),
+            release=Mock()))
+        with pytest.raises(MIoTOauthError) as exc:
+            await oauth.refresh_access_token_async('fake-refresh')
+        assert exc.value.http_status == 200
+        assert exc.value.provider_code == 12345
+        client._oauth.refresh_access_token_async.side_effect = exc.value
+        assert not await client.refresh_oauth_info_async()
+        assert 'http_status=200' in caplog.text
+        assert 'provider_code=12345' in caplog.text
+        assert 'fake-sensitive-payload' not in caplog.text
+    finally:
+        await oauth.deinit_async()
+
+
+async def test_oauth_accepts_string_success_code():
+    from miot.miot_cloud import MIoTOauthClient
+    oauth = MIoTOauthClient('123', 'http://localhost', 'cn', 'uuid')
+    try:
+        oauth._session.get = AsyncMock(return_value=SimpleNamespace(
+            status=200, text=AsyncMock(return_value=json.dumps({
+                'code': '0', 'result': {'access_token': 'fake',
+                'refresh_token': 'fake-refresh', 'expires_in': 3600}})),
+            release=Mock()))
+        result = await oauth.refresh_access_token_async('fake-refresh')
+        assert result['expires_at'] > result['expires_ts']
+    finally:
+        await oauth.deinit_async()

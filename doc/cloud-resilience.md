@@ -153,3 +153,31 @@ Two tests failed on the preceding revision and all three pass with this fix.
 Total: 46 CI-marked tests, 10 format checks and 6 native HA smoke tests pass.
 This establishes scheduler recovery under synthetic faults, not guaranteed
 recovery during a real Xiaomi regional outage.
+
+## Fourth pass: existing expired grants must offer interactive re-authentication
+
+On the TV Box, after enabling the existing China and Singapore entries,
+the retry logs showed a generic MIoTOauthError and increasing backoff.
+Both persisted grants had expired (legacy expires_in = 259200 seconds);
+the provider's exact error code was not visible in the old log. The
+Configure dialog incorrectly returned network_connect_error because its
+guard required a specifically classified revoked grant. The network check
+was short-circuited for generic OAuth errors.
+
+Keep terminal rejection and transient error semantics separate. An explicit
+Configure action now qualifies for re-authentication if the stored grant
+has actually expired (using actual expiry or the legacy 0.7 threshold plus
+the remaining lifetime), or is known revoked; it still requires the network
+check to pass. A still-valid grant with a transient failure does not force
+the user through OAuth. A completed but not yet durably stored rotation is
+not treated as an expired grant. Numeric response codes, including decimal
+string forms, are normalized; structured HTTP status and numeric provider
+code are logged without response text, URLs, or tokens.
+
+Verification: 51 CI-marked tests, 10 format tests, 8 native HA 2026.11.3
+smoke tests. Four new targeted unit cases and the existing-entry Configure
+flow regression failed before this change and pass afterward. The actual
+old grants on the Box are expired; the precise upstream response from the
+previous revision remains unknown. Re-authentication must be completed
+interactively, against the existing entry, without recreating device or
+entity configuration.

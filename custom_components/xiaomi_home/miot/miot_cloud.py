@@ -178,27 +178,42 @@ class MIoTOauthClient:
         if http_res.status == 401:
             http_res.release()
             raise MIoTOauthError(
-                'unauthorized(401)', MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED)
+                'unauthorized(401)', MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED,
+                http_status=401)
         if http_res.status != 200:
             http_res.release()
             raise MIoTOauthError(
-                f'invalid http status code, {http_res.status}')
+                f'invalid http status code, {http_res.status}',
+                http_status=http_res.status)
 
         res_str = await http_res.text()
-        res_obj = json.loads(res_str)
-        if isinstance(res_obj, dict) and res_obj.get('code') == 96009:
+        try:
+            res_obj = json.loads(res_str)
+        except json.JSONDecodeError as err:
+            raise MIoTOauthError(
+                'invalid oauth JSON response', http_status=200) from err
+        provider_code = res_obj.get('code') if isinstance(res_obj, dict) else None
+        if (isinstance(provider_code, str) and provider_code.isascii()
+                and provider_code.isdecimal() and len(provider_code) <= 10):
+            provider_code = int(provider_code)
+        if type(provider_code) is not int:
+            provider_code = None
+        if provider_code == 96009:
             raise MIoTOauthError(
                 'invalid refresh token (96009)',
-                MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED)
+                MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED,
+                http_status=200, provider_code=provider_code)
         if (
             not isinstance(res_obj, dict)
-            or res_obj.get('code', None) != 0
+            or provider_code != 0
             or not isinstance(res_obj.get('result'), dict)
             or not all(
                 key in res_obj['result']
                 for key in ['access_token', 'refresh_token', 'expires_in'])
         ):
-            raise MIoTOauthError('invalid oauth response')
+            raise MIoTOauthError(
+                'invalid oauth response', http_status=200,
+                provider_code=provider_code)
 
         expires_in = res_obj['result']['expires_in']
         now = time.time()

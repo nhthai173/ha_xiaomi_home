@@ -101,6 +101,40 @@ class NativeFlowTests(unittest.IsolatedAsyncioTestCase):
         flow._miot_storage.update_user_config_async.assert_awaited_once()
         create.assert_called_once()
 
+    async def test_expired_grant_configure_opens_oauth_form(self):
+        entry = SimpleNamespace(entry_id='test-entry', data={
+            'virtual_did': 'fixture', 'uid': 'fixture-user',
+            'storage_path': '/unused', 'cloud_server': 'cn',
+            'home_selected': {'fixture-home': {}}})
+        flow = cfg.OptionsFlowHandler(entry)
+        flow.hass = SimpleNamespace(data={})
+        client = Mock(
+            miot_network=Mock(get_network_status_async=AsyncMock(return_value=True)),
+            refresh_oauth_info_async=AsyncMock(return_value=False),
+            oauth_reauth_required=False, oauth_reauth_available=True)
+        with patch.object(cfg, 'get_miot_instance_async',
+                          AsyncMock(return_value=client)):
+            result = await flow.async_step_init()
+        self.assertEqual(result['step_id'], 'auth_config')
+        self.assertTrue(flow._need_reload)
+
+    async def test_transient_error_without_reauth_eligibility_stays_network_error(self):
+        entry = SimpleNamespace(entry_id='test-entry', data={
+            'virtual_did': 'fixture', 'uid': 'fixture-user',
+            'storage_path': '/unused', 'cloud_server': 'cn',
+            'home_selected': {'fixture-home': {}}})
+        flow = cfg.OptionsFlowHandler(entry)
+        flow.hass = SimpleNamespace(data={})
+        client = Mock(
+            miot_network=Mock(get_network_status_async=AsyncMock(return_value=True)),
+            refresh_oauth_info_async=AsyncMock(return_value=False),
+            oauth_reauth_required=False, oauth_reauth_available=False)
+        with patch.object(cfg, 'get_miot_instance_async',
+                          AsyncMock(return_value=client)):
+            with self.assertRaises(AbortFlow) as exc:
+                await flow.async_step_init()
+            self.assertEqual(exc.exception.reason, 'network_connect_error')
+
     async def test_native_temperature_and_tracker_contract(self):
         self.assertIn('native_target_temperature', climate.FeatureTargetTemperature.__dict__)
         self.assertIn('native_current_temperature', climate.FeatureTemperature.__dict__)
