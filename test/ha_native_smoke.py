@@ -135,6 +135,52 @@ class NativeFlowTests(unittest.IsolatedAsyncioTestCase):
                 await flow.async_step_init()
             self.assertEqual(exc.exception.reason, 'network_connect_error')
 
+    async def test_existing_entry_grant_replacement_closes_probe_and_serializes(self):
+        entry = SimpleNamespace(entry_id='test-entry', data={
+            'virtual_did': 'fixture', 'uuid': 'fixture-uuid', 'uid': 'fixture-user',
+            'storage_path': '/unused', 'cloud_server': 'cn',
+            'home_selected': {'fixture-home': {}}})
+        flow = cfg.OptionsFlowHandler(entry)
+        flow.hass = SimpleNamespace(data={})
+        flow._cc_fut_oauth_code = asyncio.get_running_loop().create_future()
+        flow._cc_fut_oauth_code.set_result('fixture-code')
+        grant = {'access_token': 'fixture-access', 'refresh_token': 'fixture-refresh'}
+        flow._reauth_oauth = Mock(get_access_token_async=AsyncMock(return_value=grant))
+        flow._miot_http = Mock()
+        flow._miot_storage = Mock(update_user_config_async=AsyncMock())
+        flow._miot_client = Mock(replace_oauth_info_async=AsyncMock(return_value=True))
+        probe = Mock(get_uid_async=AsyncMock(return_value='fixture-user'),
+                     deinit_async=AsyncMock())
+        with patch.object(cfg, 'get_system_info_str', AsyncMock(return_value='fixture')), \
+             patch.object(cfg, 'MIoTHttpClient', return_value=probe):
+            await flow._OptionsFlowHandler__check_oauth_impl_async()
+        probe.deinit_async.assert_awaited_once()
+        flow._miot_client.replace_oauth_info_async.assert_awaited_once_with(grant)
+        flow._miot_http.update_http_header.assert_not_called()
+        flow._miot_storage.update_user_config_async.assert_not_awaited()
+        self.assertEqual(flow._auth_info, grant)
+
+    async def test_existing_entry_wrong_account_does_not_replace_grant(self):
+        entry = SimpleNamespace(entry_id='test-entry', data={
+            'virtual_did': 'fixture', 'uuid': 'fixture-uuid', 'uid': 'fixture-user',
+            'storage_path': '/unused', 'cloud_server': 'cn',
+            'home_selected': {'fixture-home': {}}})
+        flow = cfg.OptionsFlowHandler(entry)
+        flow.hass = SimpleNamespace(data={})
+        flow._cc_fut_oauth_code = asyncio.get_running_loop().create_future()
+        flow._cc_fut_oauth_code.set_result('fixture-code')
+        flow._reauth_oauth = Mock(get_access_token_async=AsyncMock(return_value={'access_token':'fixture'}))
+        flow._miot_client = Mock(replace_oauth_info_async=AsyncMock())
+        probe = Mock(get_uid_async=AsyncMock(return_value='wrong-user'),
+                     deinit_async=AsyncMock())
+        with patch.object(cfg, 'get_system_info_str', AsyncMock(return_value='fixture')), \
+             patch.object(cfg, 'MIoTHttpClient', return_value=probe):
+            with self.assertRaises(AbortFlow) as err:
+                await flow._OptionsFlowHandler__check_oauth_impl_async()
+        self.assertEqual(err.exception.reason, 'inconsistent_account')
+        probe.deinit_async.assert_awaited_once()
+        flow._miot_client.replace_oauth_info_async.assert_not_awaited()
+
     async def test_native_temperature_and_tracker_contract(self):
         self.assertIn('native_target_temperature', climate.FeatureTargetTemperature.__dict__)
         self.assertIn('native_current_temperature', climate.FeatureTemperature.__dict__)

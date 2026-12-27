@@ -103,11 +103,13 @@ class MIoTOauthError(MIoTError):
 
     def __init__(
         self, message: Any, code: MIoTErrorCode = MIoTErrorCode.CODE_UNKNOWN,
-        *, http_status: int | None = None, provider_code: int | None = None
+        *, http_status: int | None = None, provider_code: int | None = None,
+        peer: str | None = None
     ) -> None:
         super().__init__(message, code)
         self.http_status = http_status
         self.provider_code = provider_code
+        self.peer = peer
 
 
 class MIoTHttpError(MIoTError):

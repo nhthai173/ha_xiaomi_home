@@ -181,3 +181,28 @@ old grants on the Box are expired; the precise upstream response from the
 previous revision remains unknown. Re-authentication must be completed
 interactively, against the existing entry, without recreating device or
 entity configuration.
+
+## Fifth pass: diagnose the authorization-code exchange and preserve live grant
+
+The existing-entry Configure flow now opens, but the 18:09 China callback
+reached HA and failed specifically in the code-to-token exchange. The
+previous log captured the exception class only. Older-grant refresh on
+both regions returned HTTP 200 with provider code -6. Clock skew was
+approximately 0–1 seconds, and unauthenticated endpoint probes from both
+Mac and Box returned HTTP 200 / -8. Current China DNS candidates matched
+on both machines. Upstream issue #1091 describes a similar -6 response
+varying by CDN node; that is a hypothesis, not a proven cause here.
+
+For manual existing-entry reauth, request explicit fresh consent; record only
+the HTTP status, numeric provider code and connected IP when exposed by
+aiohttp. No token, code, URL, state or raw response body is logged. Do not
+replay a one-time authorization code or pin arbitrary external IPs. After
+a successful exchange, close the account-identity probe even for a mismatch
+and use the serialized runtime grant replacement method, rather than
+independently updating credentials while the refresh worker is running.
+
+Verification: 52 CI-marked tests, 10 format checks, 10 native HA tests.
+Added tests for safe endpoint diagnostics, explicit consent, account mismatch
+and serialized grant replacement. Real authorization has to be attempted
+again by the account owner; a CDN-related error is not fixed merely by
+logging it.

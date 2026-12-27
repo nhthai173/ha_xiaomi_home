@@ -55,6 +55,7 @@ import time
 from typing import Any, Callable, Optional
 from urllib.parse import urlencode
 import aiohttp
+import ipaddress
 
 # pylint: disable=relative-beyond-top-level
 from .common import calc_group_id
@@ -160,7 +161,8 @@ class MIoTOauthClient:
             params['state'] = state
         if scope:
             params['scope'] = ' '.join(scope).strip()
-        params['skip_confirm'] = skip_confirm
+        if skip_confirm is not None:
+            params['skip_confirm'] = str(skip_confirm).lower()
         encoded_params = urlencode(params)
 
         return f'{OAUTH2_AUTH_URL}?{encoded_params}'
@@ -175,23 +177,39 @@ class MIoTOauthClient:
             },
             timeout=MIHOME_HTTP_API_TIMEOUT
         )
+        # The response may already have been released into the connection
+        # pool. Capture an IP only when aiohttp still exposes its transport;
+        # never log URLs, query parameters, headers or response payloads.
+        peer = None
+        connection = getattr(http_res, 'connection', None)
+        transport = getattr(connection, 'transport', None)
+        if transport is None:
+            transport = getattr(getattr(http_res, '_protocol', None),
+                                'transport', None)
+        if transport is not None:
+            address = transport.get_extra_info('peername')
+            if isinstance(address, tuple) and address:
+                try:
+                    peer = str(ipaddress.ip_address(address[0]))
+                except ValueError:
+                    pass
         if http_res.status == 401:
             http_res.release()
             raise MIoTOauthError(
                 'unauthorized(401)', MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED,
-                http_status=401)
+                http_status=401, peer=peer)
         if http_res.status != 200:
             http_res.release()
             raise MIoTOauthError(
                 f'invalid http status code, {http_res.status}',
-                http_status=http_res.status)
+                http_status=http_res.status, peer=peer)
 
         res_str = await http_res.text()
         try:
             res_obj = json.loads(res_str)
         except json.JSONDecodeError as err:
             raise MIoTOauthError(
-                'invalid oauth JSON response', http_status=200) from err
+                'invalid oauth JSON response', http_status=200, peer=peer) from err
         provider_code = res_obj.get('code') if isinstance(res_obj, dict) else None
         if (isinstance(provider_code, str) and provider_code.isascii()
                 and provider_code.isdecimal() and len(provider_code) <= 10):
@@ -202,7 +220,7 @@ class MIoTOauthClient:
             raise MIoTOauthError(
                 'invalid refresh token (96009)',
                 MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED,
-                http_status=200, provider_code=provider_code)
+                http_status=200, provider_code=provider_code, peer=peer)
         if (
             not isinstance(res_obj, dict)
             or provider_code != 0
@@ -213,8 +231,9 @@ class MIoTOauthClient:
         ):
             raise MIoTOauthError(
                 'invalid oauth response', http_status=200,
-                provider_code=provider_code)
+                provider_code=provider_code, peer=peer)
 
+        _LOGGER.info('OAuth token request succeeded: http_status=200 peer=%s', peer)
         expires_in = res_obj['result']['expires_in']
         now = time.time()
         return {

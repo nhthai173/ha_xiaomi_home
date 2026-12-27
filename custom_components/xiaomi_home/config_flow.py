@@ -581,7 +581,11 @@ class XiaomiMihomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     _LOGGER.error('get nick name failed')
             except Exception as err:
                 _LOGGER.error(
-                    'Get access token failed: %s', type(err).__name__)
+                    'Get access token failed: %s http_status=%s provider_code=%s peer=%s',
+                    type(err).__name__,
+                    err.http_status if isinstance(err, MIoTOauthError) else None,
+                    err.provider_code if isinstance(err, MIoTOauthError) else None,
+                    err.peer if isinstance(err, MIoTOauthError) else None)
                 raise MIoTConfigError('get_token_error') from err
 
         # TASK 3: Get home info
@@ -1236,7 +1240,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     raise AbortFlow('already_in_progress')
                 oauth_state = secrets.token_urlsafe(32)
                 self._cc_oauth_auth_url = self._reauth_oauth.gen_auth_url(
-                    state=oauth_state)
+                    state=oauth_state, skip_confirm=False)
                 self.hass.data[DOMAIN][self._virtual_did]['oauth_owner'] = self
                 self.hass.data[DOMAIN][self._virtual_did]['oauth_state'] = (
                     oauth_state)
@@ -1337,7 +1341,11 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     code=oauth_code)
             except Exception as err:
                 _LOGGER.error(
-                    'Get access token failed: %s', type(err).__name__)
+                    'Get access token failed: %s http_status=%s provider_code=%s peer=%s',
+                    type(err).__name__,
+                    err.http_status if isinstance(err, MIoTOauthError) else None,
+                    err.provider_code if isinstance(err, MIoTOauthError) else None,
+                    err.peer if isinstance(err, MIoTOauthError) else None)
                 raise MIoTConfigError('get_token_error') from err
             # Check uid
             system_info = await get_system_info_str(self.hass)
@@ -1348,15 +1356,14 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 uuid=self._entry_data['uuid'],
                 system_info=system_info,
                 loop=self._main_loop)
-            if await m_http.get_uid_async() != self._uid:
-                raise AbortFlow('inconsistent_account')
-            del m_http
-            self._miot_http.update_http_header(
-                access_token=auth_info['access_token'])
-            if not await self._miot_storage.update_user_config_async(
-                    uid=self._uid,
-                    cloud_server=self._cloud_server,
-                    config={'auth_info': auth_info}):
+            try:
+                if await m_http.get_uid_async() != self._uid:
+                    raise AbortFlow('inconsistent_account')
+            finally:
+                await m_http.deinit_async()
+            # Serialize grant replacement with the existing refresh task.
+            # Never publish new credentials before durable persistence.
+            if not await self._miot_client.replace_oauth_info_async(auth_info):
                 raise AbortFlow('storage_error')
             self._auth_info = auth_info
 

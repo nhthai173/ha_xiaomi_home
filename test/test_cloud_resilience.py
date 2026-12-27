@@ -694,3 +694,27 @@ async def test_oauth_accepts_string_success_code():
         assert result['expires_at'] > result['expires_ts']
     finally:
         await oauth.deinit_async()
+
+
+async def test_oauth_endpoint_diagnostics_and_forced_consent():
+    from miot.miot_cloud import MIoTOauthClient
+    from miot.miot_error import MIoTOauthError
+    from urllib.parse import parse_qs, urlsplit
+    oauth = MIoTOauthClient('123','http://localhost','cn','uuid')
+    try:
+        auth_url = oauth.gen_auth_url(skip_confirm=False)
+        assert parse_qs(urlsplit(auth_url).query)['skip_confirm'] == ['false']
+        transport = Mock(get_extra_info=Mock(return_value=('192.0.2.1',443)))
+        oauth._session.get = AsyncMock(return_value=SimpleNamespace(
+            status=200, text=AsyncMock(return_value=json.dumps(
+                {'code':-6,'message':'fake-sensitive-payload'})),
+            connection=SimpleNamespace(transport=transport)))
+        with pytest.raises(MIoTOauthError) as err:
+            await oauth.get_access_token_async('fake-code')
+        assert err.value.peer == '192.0.2.1'
+        assert err.value.http_status == 200
+        assert err.value.provider_code == -6
+        assert 'fake-sensitive-payload' not in str(err.value)
+        oauth._session.get.assert_awaited_once()
+    finally:
+        await oauth.deinit_async()

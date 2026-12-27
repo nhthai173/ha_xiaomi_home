@@ -747,11 +747,12 @@ class MIoTClient:
                 # Do not include credentials, request URL or response body.
                 _LOGGER.warning(
                     'OAuth refresh failed (%s, %s); retry in %ss; '
-                    'existing_access_usable=%s http_status=%s provider_code=%s',
+                    'existing_access_usable=%s http_status=%s provider_code=%s peer=%s',
                     self._cloud_server, type(err).__name__, delay,
                     self._cloud_auth_ready,
                     err.http_status if isinstance(err, MIoTOauthError) else None,
-                    err.provider_code if isinstance(err, MIoTOauthError) else None)
+                    err.provider_code if isinstance(err, MIoTOauthError) else None,
+                    err.peer if isinstance(err, MIoTOauthError) else None)
             return self._cloud_auth_ready
 
     async def __refresh_auth_timer_async(self) -> None:
