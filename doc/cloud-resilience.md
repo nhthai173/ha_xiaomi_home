@@ -1,0 +1,75 @@
+# Cloud resilience experiment (v0.5.0)
+
+## Scope
+
+Personal, non-commercial Home Assistant use under the upstream license.
+Baseline: Xiaomi Home v0.5.0, commit
+`75b3acb6325a3a8d295688b13904737d6738a6a5`.
+This is an experimental branch, not a release or a deployed integration.
+It changes neither the selected cloud region, OAuth client identity,
+device eligibility rules, TLS verification, nor the device registry.
+Cloud endpoint routing and physical network latency are not changed.
+
+## Trace and findings
+
+| Priority | Baseline evidence | Failure mode | Experiment |
+|---|---|---|---|
+| P0 | [OAuth refresh](https://github.com/XiaoMi/ha_xiaomi_home/blob/v0.5.0/custom_components/xiaomi_home/miot/miot_client.py#L541-L599), [OAuth response](https://github.com/XiaoMi/ha_xiaomi_home/blob/v0.5.0/custom_components/xiaomi_home/miot/miot_cloud.py#L165-L204) | Error ends refresh scheduling; network-up callback is not repeated if generic Internet remains online. A revoked refresh token cannot be repaired by retry. Token response may be logged. | Typed 96009/401, one shielded refresh task per entry, automatic capped exponential retry (10–300 s, jitter), explicit reconnect and device-list refresh on recovery. A rejected refresh token requires new authorization; no repeated calls with the same revoked token. Remove auth credential logging. |
+| P0 | [Storage write](https://github.com/XiaoMi/ha_xiaomi_home/blob/v0.5.0/custom_components/xiaomi_home/miot/miot_storage.py#L194-L230) | Truncates existing config before writing; rotation before successful persistence can leave old/invalid token. | Save before using new credentials, retain pending rotation in memory if storage fails, atomic same-directory config replacement, fsync file, restrictive mode. Do not overwrite a newer manually authorized token on subsequent retry. No claim of durability across all sudden power losses/filesystem failures. |
+| P1 | [Network transition](https://github.com/XiaoMi/ha_xiaomi_home/blob/v0.5.0/custom_components/xiaomi_home/miot/miot_client.py#L1034-L1051), [MQTT state](https://github.com/XiaoMi/ha_xiaomi_home/blob/v0.5.0/custom_components/xiaomi_home/miot/miot_client.py#L1096-L1130) | Generic Internet status is not regional HTTP or MQTT health. Broker disconnect marks cloud devices offline even if HTTP still works. | Keep HTTP availability on MQTT loss until two failed coarse device-list checks; poll device list only while MQTT down (60–70 s); leave live LAN/gateway state intact. Coalesce full-list fetches. A valid empty list is distinct from malformed/absent response. |
+| P1 | [Cloud batching](https://github.com/XiaoMi/ha_xiaomi_home/blob/v0.5.0/custom_components/xiaomi_home/miot/miot_cloud.py#L762-L845) | Shared Future may be cancelled by one waiter; subsequent set_result fails, risking stuck queue. Partial/duplicate/unsolicited results can leave inconsistent pending batches. Slow transport can cause repeated timeouts. | Shield shared future, settle each key once, ignore unsolicited/duplicate entries. On transport timeout, connection error or selected 429/5xx, property-read cooldown 5–60 s, single half-open probe. No new proactive request, no blocking/retrying writes. Respect existing 150-property aggregation and session pooling. |
+| P1 | [Read fallback](https://github.com/XiaoMi/ha_xiaomi_home/blob/v0.5.0/custom_components/xiaomi_home/miot/miot_client.py#L734-L774), [bulk fallback](https://github.com/XiaoMi/ha_xiaomi_home/blob/v0.5.0/custom_components/xiaomi_home/miot/miot_client.py#L1656-L1825) | False, 0 and empty string treated as missing by direct read. Partial cloud results silently drop missing keys. Local fallback pops ineligible requests and may put coroutine objects back under wrong keys. | Preserve falsey values, try only missing properties through eligible existing routes (one read per device in this partial-result cycle); retain original keys/params on full fallback failure. No local fallback in cloud-only mode. Do not add unsupported devices or bypass existing LAN limits. |
+
+## What remains deliberately unchanged
+
+- Cloud commands/actions are not automatically replayed after timeout/401,
+  and an uncertain local write is never repeated through the cloud.
+- No blanket LAN-first bulk polling: some devices are sensitive to rapid reads.
+  Missing properties with no eligible local route or a failed one-shot fallback
+  may remain unknown until a later request/push.
+- Upstream MQTT reconnect backoff (10–600 s) and transport deadlines are retained.
+  HTTP device-list checks are not a substitute for real MQTT push delivery.
+- No new background ping probe or VPN/proxy. Generic network monitoring still
+  uses upstream logic; distinguish real regional endpoint reliability with
+  measured traffic before redesigning network detection.
+- Do not attempt to fix an actually revoked token by changing DNS, region,
+  disabling TLS verification or retrying credentials endlessly.
+
+## Offline verification
+
+Run:
+```sh
+pip install pytest pytest-asyncio pytest-dependency zeroconf paho-mqtt psutil cryptography python-slugify pyyaml aiohttp
+pytest -q -m github test/
+pytest -q -m github test/check_rule_format.py
+```
+
+The new regressions exercise the production client using fake storage, MQTT,
+and HTTP transports, with no real accounts or device writes. They include
+fault injection, concurrency, cancellation, missing values, invalid lists,
+local fallback, stale 401, MQTT/HTTP independence and atomic save failure.
+A synthetic timeout followed by 20 read attempts sends only one upstream
+request until the cooldown; the half-open probe sends one more. This is a call
+count test, not a network latency benchmark. Six selected regression cases
+were also exercised against the baseline and failed, as expected.
+Live interactive/account/network tests are excluded by the upstream CI marker.
+
+## Deployment validation plan (not yet run)
+
+1. Reauthorize the existing integration if credentials were revoked; preserve
+   existing entity IDs and region. Record a baseline on unmodified v0.5.0.
+2. Verify read-only availability and property values for cloud-only and
+   LAN-capable devices, then measure API/MQTT p50/p95, errors, time-to-recovery,
+   unavailable duration and host CPU/RSS over 24–48 h.
+3. In an isolated environment inject HTTP delay, 503/429, dropped responses,
+   401, MQTT-only outage and network transition. Confirm recovery, no
+   repeated revoked-token attempts and no changes to local routes. Keep
+   commands out of network fault tests unless a safe endpoint is selected.
+4. Only after baseline comparison, install the branch with the same integration
+   domain and backup/rollback the component directory. Do not delete storage
+   or re-add the integration. Roll back if availability, CPU or event delivery
+   regresses. Test the gateway/cert path on real hardware separately.
+5. If cross-border latency remains material, compare existing direct path
+   against an authorized alternate egress with identical CN endpoint and TLS
+   identity. Do not infer that a different country/region endpoint serves
+   the same account/device data.

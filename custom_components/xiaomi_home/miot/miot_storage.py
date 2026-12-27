@@ -51,6 +51,7 @@ import binascii
 import json
 import shutil
 import time
+import tempfile
 import traceback
 import hashlib
 from datetime import datetime, timezone
@@ -220,6 +221,25 @@ class MIoTStorage:
                     'save error, unsupported data type, %s',
                     type(data).__name__)
                 return False
+            if with_hash and Path(full_path).parent.name == 'miot_config':
+                # OAuth rotates refresh tokens. A failed write must not
+                # truncate the only persisted credentials.
+                tmp_path = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode='wb', dir=Path(full_path).parent,
+                        prefix='.config-', delete=False
+                    ) as w_file:
+                        tmp_path = w_file.name
+                        w_file.write(w_bytes)
+                        w_file.write(hashlib.sha256(w_bytes).digest())
+                        w_file.flush()
+                        os.fsync(w_file.fileno())
+                    os.replace(tmp_path, full_path)
+                finally:
+                    if tmp_path and os.path.exists(tmp_path):
+                        os.unlink(tmp_path)
+                return True
             with open(full_path, 'wb') as w_file:
                 w_file.write(w_bytes)
                 if with_hash:

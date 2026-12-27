@@ -50,6 +50,7 @@ from typing import Any, Callable, Optional, final
 import asyncio
 import json
 import logging
+import random
 import time
 import traceback
 from dataclasses import dataclass
@@ -66,7 +67,7 @@ from .const import (
     OAUTH2_CLIENT_ID, SUPPORT_CENTRAL_GATEWAY_CTRL,
     DEFAULT_COVER_DEAD_ZONE_WIDTH)
 from .miot_cloud import MIoTHttpClient, MIoTOauthClient
-from .miot_error import MIoTClientError, MIoTErrorCode
+from .miot_error import MIoTClientError, MIoTErrorCode, MIoTOauthError
 from .miot_mips import (
     MIoTDeviceState, MipsCloudClient, MipsDeviceState,
     MipsLocalClient)
@@ -79,6 +80,8 @@ from .miot_i18n import MIoTI18n
 _LOGGER = logging.getLogger(__name__)
 
 
+AUTH_RETRY_MIN = 10
+AUTH_RETRY_MAX = 300
 REFRESH_PROPS_DELAY = 0.2
 REFRESH_PROPS_RETRY_DELAY = 3
 REFRESH_CLOUD_DEVICES_DELAY = 6
@@ -235,8 +238,19 @@ class MIoTClient:
 
         self._mips_local_state_changed_timers = {}
         self._refresh_token_timer = None
+        self._auth_task: Optional[asyncio.Task] = None
+        self._auth_retry_delay = AUTH_RETRY_MIN
+        self._last_token_rotation = None
+        self._auth_force_refresh = False
+        self._auth_rejected_token: Optional[str] = None
+        self._auth_pending: Optional[dict] = None
+        self._auth_pending_source: Optional[str] = None
+        self._cloud_auth_ready = False
+        self._closing = False
         self._refresh_cert_timer = None
         self._refresh_cloud_devices_timer = None
+        self._cloud_devices_refreshing = False
+        self._cloud_devices_failures = 0
 
         # Refresh prop
         self._refresh_props_list = {}
@@ -261,18 +275,7 @@ class MIoTClient:
         if not self._user_config:
             # Integration need to be add again
             raise MIoTClientError('load_user_config_async error')
-        # Hide sensitive info in printing
-        p_user_config: dict = deepcopy(self._user_config)
-        p_access_token: str = p_user_config['auth_info']['access_token']
-        p_refresh_token: str = p_user_config['auth_info']['refresh_token']
-        p_mac_key: str = p_user_config['auth_info']['mac_key']
-        p_user_config['auth_info'][
-            'access_token'] = f"{p_access_token[:5]}***{p_access_token[-5:]}"
-        p_user_config['auth_info'][
-            'refresh_token'] = f"{p_refresh_token[:5]}***{p_refresh_token[-5:]}"
-        p_user_config['auth_info'][
-            'mac_key'] = f"{p_mac_key[:5]}***{p_mac_key[-5:]}"
-        _LOGGER.debug('user config, %s', json.dumps(p_user_config))
+        _LOGGER.debug('loaded user config (%s)', self._cloud_server)
         # MIoT i18n client
         self._i18n = MIoTI18n(
             lang=self._entry_data.get(
@@ -297,6 +300,7 @@ class MIoTClient:
             uuid=self._entry_data['uuid'],
             system_info=self._system_info,
             loop=self._main_loop)
+        self._http.on_unauthorized = self.__on_http_unauthorized
         # MIoT cert client
         self._cert = MIoTCert(
             storage=self._storage,
@@ -378,6 +382,14 @@ class MIoTClient:
         _LOGGER.info('init_async, %s, %s', self._uid, self._cloud_server)
 
     async def deinit_async(self) -> None:
+        self._closing = True
+        self._http.on_unauthorized = None
+        if self._refresh_token_timer:
+            self._refresh_token_timer.cancel()
+            self._refresh_token_timer = None
+        # Allow an in-flight rotated token to be persisted before closing.
+        if self._auth_task:
+            await asyncio.shield(self._auth_task)
         self._network.unsub_network_status(
             key=f'{self._uid}-{self._cloud_server}')
         # Cancel refresh props
@@ -537,66 +549,152 @@ class MIoTClient:
     def persistent_notify(self, func) -> None:
         self._persistence_notify = func
 
+    @property
+    def oauth_reauth_required(self) -> bool:
+        return self._auth_rejected_token is not None
+
+    @final
+    def __on_http_unauthorized(self) -> None:
+        """Refresh once for a current access token rejected by the API."""
+        if self._closing or not self._cloud_auth_ready:
+            return
+        self._cloud_auth_ready = False
+        self._auth_force_refresh = True
+        # A newly issued token can also be rejected. Avoid a tight rotation loop.
+        elapsed = (self._main_loop.time() - self._last_token_rotation
+                   if self._last_token_rotation is not None else AUTH_RETRY_MAX)
+        self.__request_refresh_auth_info(max(0, int(AUTH_RETRY_MIN - elapsed)))
+
     @final
     async def refresh_oauth_info_async(self) -> bool:
+        if self._closing:
+            return False
+        # Timer, network changes and options callers share one rotation.
+        # A cancelled caller must not cancel a possibly rotated refresh token.
+        if self._auth_task is None or self._auth_task.done():
+            self._auth_task = self._main_loop.create_task(
+                self.__refresh_oauth_once_async())
+        return await asyncio.shield(self._auth_task)
+
+    async def __refresh_oauth_once_async(self) -> bool:
+        if self._closing:
+            return False
+        if self._refresh_token_timer:
+            self._refresh_token_timer.cancel()
+            self._refresh_token_timer = None
+        recovering = not self._cloud_auth_ready
+        auth_info = None
         try:
-            # Load auth info
-            auth_info: Optional[dict] = None
-            user_config: dict = await self._storage.load_user_config_async(
+            user_config = await self._storage.load_user_config_async(
                 uid=self._uid, cloud_server=self._cloud_server,
                 keys=['auth_info'])
-            if (
-                not user_config
-                or (auth_info := user_config.get('auth_info', None)) is None
-            ):
-                raise MIoTClientError('load_user_config_async error')
-            if (
-                'expires_ts' not in auth_info
-                or 'access_token' not in auth_info
-                or 'refresh_token' not in auth_info
+            auth_info = (user_config or {}).get('auth_info')
+            if not isinstance(auth_info, dict) or not all(
+                key in auth_info for key in
+                ('expires_ts', 'access_token', 'refresh_token')
             ):
                 raise MIoTClientError('invalid auth info')
-            # Determine whether to update token
-            refresh_time = int(auth_info['expires_ts'] - time.time())
-            if refresh_time <= 60:
-                valid_auth_info = await self._oauth.refresh_access_token_async(
+            if (self._auth_pending is not None
+                    and auth_info['refresh_token'] not in (
+                        self._auth_pending_source,
+                        self._auth_pending['refresh_token'])):
+                # Options flow has supplied newer credentials.
+                self._auth_pending = None
+                self._auth_pending_source = None
+                self._auth_force_refresh = False
+            if self._auth_rejected_token == auth_info['refresh_token']:
+                # Only re-authentication with new credentials can resolve this.
+                return False
+            if self._auth_rejected_token is not None:
+                self._auth_force_refresh = False
+            if not self._network.network_status:
+                # Cached valid credentials still permit offline configuration.
+                # Do not contact the cloud until the network returns.
+                return (not self._auth_force_refresh
+                        and self._auth_pending is None
+                        and auth_info['expires_ts'] - time.time() > 60)
+            if self._auth_pending is None and (
+                self._auth_force_refresh
+                or auth_info['expires_ts'] - time.time() <= 60
+            ):
+                self._auth_pending_source = auth_info['refresh_token']
+                self._auth_pending = await self._oauth.refresh_access_token_async(
                     refresh_token=auth_info['refresh_token'])
-                auth_info = valid_auth_info
-                # Update http token
-                self._http.update_http_header(
-                    access_token=valid_auth_info['access_token'])
-                # Update mips cloud token
-                self._mips_cloud.update_access_token(
-                    access_token=valid_auth_info['access_token'])
-                # Update storage
+            if self._auth_pending is not None:
+                # Never rotate the old refresh token again after a disk error.
+                auth_info = self._auth_pending
                 if not await self._storage.update_user_config_async(
-                        uid=self._uid, cloud_server=self._cloud_server,
-                        config={'auth_info': auth_info}):
+                    uid=self._uid, cloud_server=self._cloud_server,
+                    config={'auth_info': auth_info}
+                ):
                     raise MIoTClientError('update_user_config_async error')
-                _LOGGER.info(
-                    'refresh oauth info, get new access_token, %s',
-                    auth_info)
-                refresh_time = int(auth_info['expires_ts'] - time.time())
-                if refresh_time <= 0:
-                    raise MIoTClientError('invalid expires time')
+                self._auth_pending = None
+                self._auth_pending_source = None
+                self._last_token_rotation = self._main_loop.time()
+            refresh_time = int(auth_info['expires_ts'] - time.time())
+            if refresh_time <= 0:
+                raise MIoTClientError('invalid expires time')
+            if self._closing:
+                return False
+            self._http.update_http_header(
+                access_token=auth_info['access_token'])
+            self._mips_cloud.update_access_token(
+                access_token=auth_info['access_token'])
+            self._user_config['auth_info'] = auth_info
+            self._auth_force_refresh = False
+            self._auth_rejected_token = None
+            self._auth_retry_delay = AUTH_RETRY_MIN
             self.__show_client_error_notify(None, 'oauth_info')
-            self.__request_refresh_auth_info(refresh_time)
-
-            _LOGGER.debug(
-                'refresh oauth info (%s, %s) after %ds',
-                self._uid, self._cloud_server, refresh_time)
-            return True
+            self._cloud_auth_ready = self._network.network_status
+            if self._cloud_auth_ready:
+                self.__request_refresh_auth_info(refresh_time)
+                if recovering:
+                    self._mips_cloud.connect()
+                    if self._mips_cloud.mips_state:
+                        await self.__on_mips_cloud_state_changed(
+                            key=f'{self._uid}-{self._cloud_server}',
+                            state=True)
+                    else:
+                        self.__request_refresh_cloud_devices()
+            return self._cloud_auth_ready
         except Exception as err:
-            self.__show_client_error_notify(
-                message=self._i18n.translate(
-                    'miot.client.invalid_oauth_info'),  # type: ignore
-                notify_key='oauth_info')
-            _LOGGER.error(
-                'refresh oauth info error (%s, %s), %s, %s',
-                self._uid, self._cloud_server, err, traceback.format_exc())
-        return False
+            self._cloud_auth_ready = False
+            if self._closing:
+                return False
+            if (
+                isinstance(err, MIoTOauthError)
+                and err.code == MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED
+                and auth_info is not None
+            ):
+                self._auth_rejected_token = auth_info['refresh_token']
+                self._mips_cloud.disconnect()
+                self.__mark_cloud_unavailable()
+                self.__show_client_error_notify(
+                    self._i18n.translate('miot.client.invalid_oauth_info'),
+                    'oauth_info')
+                _LOGGER.error('OAuth rejected (%s); re-authenticate',
+                              self._cloud_server)
+            else:
+                delay = min(
+                    AUTH_RETRY_MAX, int(self._auth_retry_delay *
+                                        random.uniform(1, 1.25)))
+                self._auth_retry_delay = min(
+                    AUTH_RETRY_MAX, self._auth_retry_delay * 2)
+                if self._network.network_status:
+                    self.__request_refresh_auth_info(delay)
+                # Do not include credentials, request URL or response body.
+                _LOGGER.warning('OAuth refresh failed (%s, %s); retry in %ss',
+                                self._cloud_server, type(err).__name__, delay)
+            return False
+
+    async def __refresh_auth_timer_async(self) -> None:
+        recovering = not self._cloud_auth_ready
+        if await self.refresh_oauth_info_async() and recovering:
+            await self.refresh_user_cert_async()
 
     async def refresh_user_cert_async(self) -> bool:
+        if self._closing or not self._cloud_auth_ready:
+            return False
         try:
             if self._cloud_server not in SUPPORT_CENTRAL_GATEWAY_CTRL:
                 return True
@@ -630,14 +728,17 @@ class MIoTClient:
                 'refresh user cert (%s, %s) after %ds',
                 self._uid, self._cloud_server, refresh_time)
             return True
-        except MIoTClientError as error:
+        except Exception as error:
+            if self._closing:
+                return False
+            if self._cloud_auth_ready:
+                self.__request_refresh_user_cert(REFRESH_CLOUD_DEVICES_RETRY_DELAY)
             self.__show_client_error_notify(
                 message=self._i18n.translate(
                     'miot.client.invalid_cert_info'),  # type: ignore
                 notify_key='user_cert')
             _LOGGER.error(
-                'refresh user cert error, %s, %s',
-                error, traceback.format_exc())
+                'refresh user cert error, %s', type(error).__name__)
         return False
 
     async def set_prop_async(
@@ -688,7 +789,8 @@ class MIoTClient:
 
         # Cloud control
         device_cloud = self._device_list_cloud.get(did, None)
-        if device_cloud and device_cloud.get('online', False):
+        if (self._cloud_auth_ready and device_cloud
+                and device_cloud.get('online', False)):
             result = await self._http.set_prop_async(
                 params=[
                     {'did': did, 'siid': siid, 'piid': piid, 'value': value}
@@ -705,7 +807,7 @@ class MIoTClient:
                     # Device remove or offline
                     _LOGGER.error('device may be removed or offline, %s', did)
                     self._main_loop.create_task(
-                        await self.__refresh_cloud_device_with_dids_async(
+                        self.__refresh_cloud_device_with_dids_async(
                             dids=[did]))
                 raise MIoTClientError(
                     self.__get_exec_error_with_rc(rc=rc))
@@ -739,10 +841,10 @@ class MIoTClient:
         # them directly from the hub or device will cause device abnormalities,
         # so obtaining the cache from the cloud is the priority here.
         try:
-            if self._network.network_status:
+            if self._cloud_auth_ready and self._network.network_status:
                 result = await self._http.get_prop_async(
                     did=did, siid=siid, piid=piid)
-                if result:
+                if result is not None:
                     return result
         except Exception as err:  # pylint: disable=broad-exception-caught
             # Catch all exceptions
@@ -814,7 +916,8 @@ class MIoTClient:
                     self.__get_exec_error_with_rc(rc=rc))
         # Cloud control
         device_cloud = self._device_list_cloud.get(did, None)
-        if device_cloud and device_cloud.get('online', False):
+        if (self._cloud_auth_ready and device_cloud
+                and device_cloud.get('online', False)):
             result: dict = await self._http.action_async(
                 did=did, siid=siid, aiid=aiid, in_list=in_list)
             if result:
@@ -826,7 +929,7 @@ class MIoTClient:
                     # Device remove or offline
                     _LOGGER.error('device removed or offline, %s', did)
                     self._main_loop.create_task(
-                        await self.__refresh_cloud_device_with_dids_async(
+                        self.__refresh_cloud_device_with_dids_async(
                             dids=[did]))
                 raise MIoTClientError(
                     self.__get_exec_error_with_rc(rc=rc))
@@ -948,7 +1051,7 @@ class MIoTClient:
             self._refresh_token_timer = None
         self._refresh_token_timer = self._main_loop.call_later(
             delay_sec, lambda: self._main_loop.create_task(
-                self.refresh_oauth_info_async()))
+                self.__refresh_auth_timer_async()))
 
     @final
     def __request_refresh_user_cert(self, delay_sec: int) -> None:
@@ -1033,15 +1136,19 @@ class MIoTClient:
     @final
     async def __on_network_status_changed(self, status: bool) -> None:
         _LOGGER.info('network status changed, %s', status)
+        if self._closing:
+            return
         if status:
-            # Check auth_info
             if await self.refresh_oauth_info_async():
-                # Connect to mips cloud
-                self._mips_cloud.connect()
-                # Update device list
-                self.__request_refresh_cloud_devices()
-            await self.refresh_user_cert_async()
+                await self.refresh_user_cert_async()
         else:
+            self._cloud_auth_ready = False
+            if self._refresh_token_timer:
+                self._refresh_token_timer.cancel()
+                self._refresh_token_timer = None
+            if self._refresh_cert_timer:
+                self._refresh_cert_timer.cancel()
+                self._refresh_cert_timer = None
             self.__request_show_devices_changed_notify(delay_sec=30)
             # Cancel refresh cloud devices
             if self._refresh_cloud_devices_timer:
@@ -1049,6 +1156,7 @@ class MIoTClient:
                 self._refresh_cloud_devices_timer = None
             # Disconnect cloud mips
             self._mips_cloud.disconnect()
+            self.__mark_cloud_unavailable()
 
     @final
     async def __on_mips_service_state_change(
@@ -1097,38 +1205,51 @@ class MIoTClient:
         self, key: str, state: bool
     ) -> None:
         _LOGGER.info('cloud mips state changed, %s, %s', key, state)
+        if self._closing:
+            return
         if state:
+            if not self._cloud_auth_ready:
+                return
             # Connect
             self.__request_refresh_cloud_devices(immediately=True)
             # Sub cloud device state
             for did in list(self._device_list_cache.keys()):
                 self._mips_cloud.sub_device_state(
                     did=did, handler=self.__on_cloud_device_state_changed)
+        elif self._cloud_auth_ready and self._network.network_status:
+            # MQTT push and HTTP API are separate routes. Keep the last
+            # HTTP-confirmed state until bounded refresh attempts fail.
+            self.__request_refresh_cloud_devices(immediately=True)
         else:
-            # Disconnect
-            for did, info in self._device_list_cloud.items():
-                cloud_state_old: Optional[bool] = info.get('online', None)
-                if not cloud_state_old:
-                    # Cloud state is None or False, no need to update
-                    continue
-                info['online'] = False
-                if did not in self._device_list_cache:
-                    continue
-                self.__update_device_msg_sub(did=did)
-                state_old: Optional[bool] = self._device_list_cache[did].get(
-                    'online', None)
-                state_new: Optional[bool] = self.__check_device_state(
-                    False,
-                    self._device_list_gateway.get(
-                        did, {}).get('online', False),
-                    self._device_list_lan.get(did, {}).get('online', False))
-                if state_old == state_new:
-                    continue
-                self._device_list_cache[did]['online'] = state_new
-                sub = self._sub_device_state.get(did, None)
-                if sub and sub.handler:
-                    sub.handler(did, MIoTDeviceState.OFFLINE, sub.handler_ctx)
-            self.__request_show_devices_changed_notify()
+            self.__mark_cloud_unavailable()
+
+    def __mark_cloud_unavailable(self) -> None:
+        """Clear cloud availability without altering local routes."""
+        for did, info in self._device_list_cloud.items():
+            cloud_state_old: Optional[bool] = info.get('online', None)
+            if not cloud_state_old:
+                # Cloud state is None or False, no need to update
+                continue
+            info['online'] = False
+            if did not in self._device_list_cache:
+                continue
+            self.__update_device_msg_sub(did=did)
+            state_old: Optional[bool] = self._device_list_cache[did].get(
+                'online', None)
+            state_new: Optional[bool] = self.__check_device_state(
+                False,
+                self._device_list_gateway.get(
+                    did, {}).get('online', False),
+                self._device_list_lan.get(did, {}).get('online', False))
+            if state_old == state_new:
+                continue
+            self._device_list_cache[did]['online'] = state_new
+            sub = self._sub_device_state.get(did, None)
+            if sub and sub.handler:
+                sub.handler(
+                    did, MIoTDeviceState.ONLINE if state_new
+                    else MIoTDeviceState.OFFLINE, sub.handler_ctx)
+        self.__request_show_devices_changed_notify()
 
     @final
     async def __on_mips_local_state_changed(
@@ -1450,30 +1571,48 @@ class MIoTClient:
 
     @final
     async def __refresh_cloud_devices_async(self) -> None:
+        if self._cloud_devices_refreshing:
+            return
+        self._cloud_devices_refreshing = True
+        try:
+            await self.__refresh_cloud_devices_once_async()
+        finally:
+            self._cloud_devices_refreshing = False
+
+    async def __refresh_cloud_devices_once_async(self) -> None:
         _LOGGER.debug(
             'refresh cloud devices, %s, %s', self._uid, self._cloud_server)
         if self._refresh_cloud_devices_timer:
             self._refresh_cloud_devices_timer.cancel()
             self._refresh_cloud_devices_timer = None
+        if self._closing or not self._cloud_auth_ready:
+            return
         try:
             result = await self._http.get_devices_async(
                 home_ids=list(self._entry_data.get('home_selected', {}).keys()))
+            if not isinstance(result, dict) or not isinstance(
+                    result.get('devices'), dict):
+                raise MIoTClientError('invalid cloud device list')
         except Exception as err:  # pylint: disable=broad-exception-caught
-            _LOGGER.error('refresh cloud devices failed, %s', err)
-            self._refresh_cloud_devices_timer = self._main_loop.call_later(
-                REFRESH_CLOUD_DEVICES_RETRY_DELAY,
-                lambda: self._main_loop.create_task(
-                    self.__refresh_cloud_devices_async()))
-            return
-        if not result and 'devices' not in result:
+            _LOGGER.warning('refresh cloud devices failed, %s',
+                            type(err).__name__)
+            if not self._closing and self._cloud_auth_ready:
+                self._cloud_devices_failures += 1
+                if (self._cloud_devices_failures >= 2
+                        and not self._mips_cloud.mips_state):
+                    self.__mark_cloud_unavailable()
+                self._refresh_cloud_devices_timer = self._main_loop.call_later(
+                    REFRESH_CLOUD_DEVICES_RETRY_DELAY + random.uniform(0, 10),
+                    lambda: self._main_loop.create_task(
+                        self.__refresh_cloud_devices_async()))
             self.__show_client_error_notify(
-                message=self._i18n.translate(
-                    'miot.client.device_cloud_error'),  # type: ignore
-                notify_key='device_cloud')
+                self._i18n.translate('miot.client.device_cloud_error'),
+                'device_cloud')
             return
-        else:
-            self.__show_client_error_notify(
-                message=None, notify_key='device_cloud')
+        if self._closing or not self._cloud_auth_ready:
+            return
+        self._cloud_devices_failures = 0
+        self.__show_client_error_notify(None, 'device_cloud')
         cloud_list: dict[str, dict] = result['devices']
         await self.__update_devices_from_cloud_async(cloud_list=cloud_list)
         # Update lan device
@@ -1492,12 +1631,22 @@ class MIoTClient:
             })
 
         self.__request_show_devices_changed_notify()
+        if (not self._closing and self._cloud_auth_ready
+                and not self._mips_cloud.mips_state):
+            # Keep coarse HTTP availability while MQTT push is down.
+            # No extra property polling; stop probing on broker recovery.
+            self._refresh_cloud_devices_timer = self._main_loop.call_later(
+                REFRESH_CLOUD_DEVICES_RETRY_DELAY + random.uniform(0, 10),
+                lambda: self._main_loop.create_task(
+                    self.__refresh_cloud_devices_async()))
 
     @final
     async def __refresh_cloud_device_with_dids_async(
         self, dids: list[str]
     ) -> None:
         _LOGGER.debug('refresh cloud device with dids, %s', dids)
+        if self._closing or not self._cloud_auth_ready:
+            return
         cloud_list = await self._http.get_devices_with_dids_async(dids=dids)
         if cloud_list is None:
             _LOGGER.error('cloud http get_dev_list_async failed, %s', dids)
@@ -1507,6 +1656,9 @@ class MIoTClient:
         self.__request_show_devices_changed_notify()
 
     def __request_refresh_cloud_devices(self, immediately=False) -> None:
+        if (self._closing or not self._cloud_auth_ready
+                or self._cloud_devices_refreshing):
+            return
         _LOGGER.debug(
             'request refresh cloud devices, %s, %s',
             self._uid, self._cloud_server)
@@ -1654,7 +1806,7 @@ class MIoTClient:
 
     @final
     async def __refresh_props_from_cloud(self, patch_len: int = 150) -> bool:
-        if not self._network.network_status:
+        if not self._cloud_auth_ready or not self._network.network_status:
             return False
 
         request_list = None
@@ -1673,62 +1825,76 @@ class MIoTClient:
                 raise MIoTClientError('get_props_async failed')
             for result in results:
                 if (
-                    'did' not in result
+                    not isinstance(result, dict)
+                    or 'did' not in result
                     or 'siid' not in result
                     or 'piid' not in result
                     or 'value' not in result
                 ):
                     continue
-                request_list.pop(
-                    f'{result["did"]}|{result["siid"]}|{result["piid"]}',
-                    None)
-                self.__on_prop_msg(params=result, ctx=None)
+                key = f'{result["did"]}|{result["siid"]}|{result["piid"]}'
+                if request_list.pop(key, None) is not None:
+                    self.__on_prop_msg(params=result, ctx=None)
             if request_list:
-                _LOGGER.info(
-                    'refresh props failed, cloud, %s',
-                    list(request_list.keys()))
-                request_list = None
+                # A partial response is not a reason to re-send the whole
+                # batch. Try only missing properties via existing local
+                # routes, at most once per device in this cycle.
+                await self.__refresh_props_from_gw(request_list)
+                await self.__refresh_props_from_lan(request_list)
+                if request_list:
+                    _LOGGER.debug('cloud read: %s unresolved properties',
+                                  len(request_list))
             return True
         except Exception as err:  # pylint:disable=broad-exception-caught
             _LOGGER.error(
-                'refresh props error, cloud, %s, %s',
-                err, traceback.format_exc())
+                'refresh props error, cloud, %s', type(err).__name__)
             # Add failed request back to the list
-            self._refresh_props_list.update(request_list)
+            for key, params in request_list.items():
+                self._refresh_props_list.setdefault(key, params)
             return False
 
     @final
-    async def __refresh_props_from_gw(self) -> bool:
-        if not self._mips_local or not self._device_list_gateway:
+    async def __refresh_props_from_gw(
+        self, pending_props: Optional[dict] = None
+    ) -> bool:
+        if (self._ctrl_mode != CtrlMode.AUTO
+                or not self._mips_local or not self._device_list_gateway):
             return False
+        if pending_props is None:
+            pending_props = self._refresh_props_list
         request_list = {}
         succeed_once = False
-        for key in list(self._refresh_props_list.keys()):
+        for key in list(pending_props.keys()):
             did = key.split('|')[0]
             if did in request_list:
                 # NOTICE: A device only requests once a cycle, continuous
                 # acquisition of properties can cause device exceptions.
                 continue
-            params = self._refresh_props_list.pop(key)
+            params = pending_props[key]
             device_gw = self._device_list_gateway.get(did, None)
-            if not device_gw:
+            if (not device_gw or not device_gw.get('online')
+                    or not device_gw.get('specv2_access')):
                 # Device not exist
                 continue
             mips_gw = self._mips_local.get(device_gw['group_id'], None)
             if not mips_gw:
                 _LOGGER.error('mips gateway not exist, %s', key)
                 continue
+            pending_props.pop(key)
             request_list[did] = {
                 **params,
                 'fut': mips_gw.get_prop_async(
                     did=did, siid=params['siid'], piid=params['piid'],
                     timeout_ms=6000)}
         results = await asyncio.gather(
-            *[v['fut'] for v in request_list.values()])
+            *[v['fut'] for v in request_list.values()], return_exceptions=True)
         for (did, param), result in zip(request_list.items(), results):
-            if result is None:
+            if result is None or isinstance(result, BaseException):
                 # Don't use "not result", it will be skipped when result
                 # is 0, false
+                key = f'{did}|{param["siid"]}|{param["piid"]}'
+                pending_props.setdefault(
+                    key, {k: v for k, v in param.items() if k != 'fut'})
                 continue
             self.__on_prop_msg(
                 params={
@@ -1742,36 +1908,43 @@ class MIoTClient:
             return True
         _LOGGER.info(
             'refresh props failed, gw, %s', list(request_list.keys()))
-        # Add failed request back to the list
-        self._refresh_props_list.update(request_list)
         return False
 
     @final
-    async def __refresh_props_from_lan(self) -> bool:
-        if not self._miot_lan.init_done or len(self._mips_local) > 0:
+    async def __refresh_props_from_lan(
+        self, pending_props: Optional[dict] = None
+    ) -> bool:
+        if (self._ctrl_mode != CtrlMode.AUTO or not self._miot_lan.init_done
+                or len(self._mips_local) > 0):
             return False
+        if pending_props is None:
+            pending_props = self._refresh_props_list
         request_list = {}
         succeed_once = False
-        for key in list(self._refresh_props_list.keys()):
+        for key in list(pending_props.keys()):
             did = key.split('|')[0]
             if did in request_list:
                 # NOTICE: A device only requests once a cycle, continuous
                 # acquisition of properties can cause device exceptions.
                 continue
-            params = self._refresh_props_list.pop(key)
-            if did not in self._device_list_lan:
+            params = pending_props[key]
+            if not self._device_list_lan.get(did, {}).get('online'):
                 continue
+            pending_props.pop(key)
             request_list[did] = {
                 **params,
                 'fut': self._miot_lan.get_prop_async(
                     did=did, siid=params['siid'], piid=params['piid'],
                     timeout_ms=6000)}
         results = await asyncio.gather(
-            *[v['fut'] for v in request_list.values()])
+            *[v['fut'] for v in request_list.values()], return_exceptions=True)
         for (did, param), result in zip(request_list.items(), results):
-            if result is None:
+            if result is None or isinstance(result, BaseException):
                 # Don't use "not result", it will be skipped when result
                 # is 0, false
+                key = f'{did}|{param["siid"]}|{param["piid"]}'
+                pending_props.setdefault(
+                    key, {k: v for k, v in param.items() if k != 'fut'})
                 continue
             self.__on_prop_msg(
                 params={
@@ -1785,8 +1958,6 @@ class MIoTClient:
             return True
         _LOGGER.info(
             'refresh props failed, lan, %s', list(request_list.keys()))
-        # Add failed request back to the list
-        self._refresh_props_list.update(request_list)
         return False
 
     @final

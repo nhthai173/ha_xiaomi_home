@@ -52,7 +52,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlencode
 import aiohttp
 
@@ -175,23 +175,29 @@ class MIoTOauthClient:
             timeout=MIHOME_HTTP_API_TIMEOUT
         )
         if http_res.status == 401:
+            http_res.release()
             raise MIoTOauthError(
                 'unauthorized(401)', MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED)
         if http_res.status != 200:
+            http_res.release()
             raise MIoTOauthError(
                 f'invalid http status code, {http_res.status}')
 
         res_str = await http_res.text()
         res_obj = json.loads(res_str)
+        if isinstance(res_obj, dict) and res_obj.get('code') == 96009:
+            raise MIoTOauthError(
+                'invalid refresh token (96009)',
+                MIoTErrorCode.CODE_OAUTH_UNAUTHORIZED)
         if (
-            not res_obj
+            not isinstance(res_obj, dict)
             or res_obj.get('code', None) != 0
-            or 'result' not in res_obj
+            or not isinstance(res_obj.get('result'), dict)
             or not all(
                 key in res_obj['result']
                 for key in ['access_token', 'refresh_token', 'expires_in'])
         ):
-            raise MIoTOauthError(f'invalid http response, {res_str}')
+            raise MIoTOauthError('invalid oauth response')
 
         return {
             **res_obj['result'],
@@ -243,6 +249,8 @@ class MIoTHttpClient:
     # pylint: disable=inconsistent-quotes
     GET_PROP_AGGREGATE_INTERVAL: float = 0.2
     GET_PROP_MAX_REQ_COUNT = 150
+    READ_RETRY_MIN = 5
+    READ_RETRY_MAX = 60
     _main_loop: asyncio.AbstractEventLoop
     _session: aiohttp.ClientSession
     _host: str
@@ -267,6 +275,10 @@ class MIoTHttpClient:
 
         self._get_prop_timer = None
         self._get_prop_list = {}
+        self.on_unauthorized: Optional[Callable[[], None]] = None
+        self._read_retry_at = 0.0
+        self._read_retry_delay = self.READ_RETRY_MIN
+        self._read_probe_in_flight = False
 
         if (
             not isinstance(cloud_server, str)
@@ -310,6 +322,9 @@ class MIoTHttpClient:
         if isinstance(client_id, str):
             self._client_id = client_id
         if isinstance(access_token, str):
+            if access_token != self._access_token:
+                self._read_retry_at = 0
+                self._read_retry_delay = self.READ_RETRY_MIN
             self._access_token = access_token
 
     @property
@@ -328,16 +343,21 @@ class MIoTHttpClient:
         self, url_path: str, params: dict,
         timeout: int = MIHOME_HTTP_API_TIMEOUT
     ) -> dict:
+        request_token = self._access_token
         http_res = await self._session.get(
             url=f'{self._base_url}{url_path}',
             params=params,
             headers=self.__api_request_headers,
             timeout=timeout)
         if http_res.status == 401:
+            http_res.release()
+            if self.on_unauthorized and request_token == self._access_token:
+                self.on_unauthorized()
             raise MIoTHttpError(
                 'mihome api get failed, unauthorized(401)',
                 MIoTErrorCode.CODE_HTTP_INVALID_ACCESS_TOKEN)
         if http_res.status != 200:
+            http_res.release()
             raise MIoTHttpError(
                 f'mihome api get failed, {http_res.status}, '
                 f'{url_path}, {params}')
@@ -356,19 +376,27 @@ class MIoTHttpClient:
         self, url_path: str, data: dict,
         timeout: int = MIHOME_HTTP_API_TIMEOUT
     ) -> dict:
+        request_token = self._access_token
         http_res = await self._session.post(
             url=f'{self._base_url}{url_path}',
             json=data,
             headers=self.__api_request_headers,
             timeout=timeout)
         if http_res.status == 401:
+            http_res.release()
+            if self.on_unauthorized and request_token == self._access_token:
+                self.on_unauthorized()
             raise MIoTHttpError(
                 'mihome api get failed, unauthorized(401)',
                 MIoTErrorCode.CODE_HTTP_INVALID_ACCESS_TOKEN)
         if http_res.status != 200:
+            http_res.release()
             raise MIoTHttpError(
                 f'mihome api post failed, {http_res.status}, '
-                f'{url_path}, {data}')
+                f'{url_path}, {data}',
+                (MIoTErrorCode.CODE_UNAVAILABLE
+                 if http_res.status in (429, 500, 502, 503, 504)
+                 else MIoTErrorCode.CODE_UNKNOWN))
         res_str = await http_res.text()
         res_obj: dict = json.loads(res_str)
         if res_obj.get('code', None) != 0:
@@ -738,16 +766,35 @@ class MIoTHttpClient:
         params = [{"did": "xxxx", "siid": 2, "piid": 1},
                     {"did": "xxxxxx", "siid": 2, "piid": 2}]
         """
-        res_obj = await self.__mihome_api_post_async(
-            url_path='/app/v2/miotspec/prop/get',
-            data={
-                'datasource': 1,
-                'params': params
-            },
-        )
-        if 'result' not in res_obj:
-            raise MIoTHttpError('invalid response result')
-        return res_obj['result']
+        now = self._main_loop.time()
+        if now < self._read_retry_at or self._read_probe_in_flight:
+            raise MIoTHttpError('cloud property read cooling down',
+                                MIoTErrorCode.CODE_UNAVAILABLE)
+        probe = self._read_retry_at > 0
+        if probe:
+            self._read_probe_in_flight = True
+        try:
+            res_obj = await self.__mihome_api_post_async(
+                url_path='/app/v2/miotspec/prop/get',
+                data={'datasource': 1, 'params': params})
+            if not isinstance(res_obj.get('result'), list):
+                raise MIoTHttpError('invalid response result')
+            self._read_retry_at = 0
+            self._read_retry_delay = self.READ_RETRY_MIN
+            _LOGGER.debug('cloud read %s props in %.0fms',
+                          len(params), (self._main_loop.time()-now)*1000)
+            return res_obj['result']
+        except (TimeoutError, aiohttp.ClientError, MIoTHttpError) as err:
+            if (not isinstance(err, MIoTHttpError)
+                    or err.code == MIoTErrorCode.CODE_UNAVAILABLE):
+                self._read_retry_at = (
+                    self._main_loop.time() + self._read_retry_delay)
+                self._read_retry_delay = min(
+                    self.READ_RETRY_MAX, self._read_retry_delay * 2)
+            raise
+        finally:
+            if probe:
+                self._read_probe_in_flight = False
 
     async def __get_prop_async(self, did: str, siid: int, piid: int) -> Any:
         results = await self.get_props_async(
@@ -789,23 +836,24 @@ class MIoTHttpClient:
             _LOGGER.error('get prop batch failed, %s', err)
             results = []
 
-        for result in results:
-            if not all(
+        for result in results if isinstance(results, list) else []:
+            if not isinstance(result, dict) or not all(
                     key in result for key in ['did', 'siid', 'piid', 'value']):
                 continue
             key = f'{result["did"]}.{result["siid"]}.{result["piid"]}'
-            prop_obj = self._get_prop_list.pop(key, None)
-            if prop_obj is None:
-                _LOGGER.info('get prop error, key not exists, %s', result)
+            if key not in props_req:
                 continue
-            prop_obj['fut'].set_result(result['value'])
-            props_req.remove(key)
+            prop_obj = self._get_prop_list.pop(key, None)
+            if prop_obj is not None and not prop_obj['fut'].done():
+                prop_obj['fut'].set_result(result['value'])
+            props_req.discard(key)
 
         for key in props_req:
             prop_obj = self._get_prop_list.pop(key, None)
             if prop_obj is None:
                 continue
-            prop_obj['fut'].set_result(None)
+            if not prop_obj['fut'].done():
+                prop_obj['fut'].set_result(None)
         if props_req:
             _LOGGER.info(
                 'get prop from cloud failed, %s', props_req)
@@ -827,7 +875,7 @@ class MIoTHttpClient:
         key: str = f'{did}.{siid}.{piid}'
         prop_obj = self._get_prop_list.get(key, None)
         if prop_obj:
-            return await prop_obj['fut']
+            return await asyncio.shield(prop_obj['fut'])
         fut = self._main_loop.create_future()
         self._get_prop_list[key] = {
             'param': {'did': did, 'siid': siid, 'piid': piid},
@@ -839,7 +887,7 @@ class MIoTHttpClient:
                 lambda: self._main_loop.create_task(
                     self.__get_prop_handler()))
 
-        return await fut
+        return await asyncio.shield(fut)
 
     async def set_prop_async(self, params: list) -> list:
         """
