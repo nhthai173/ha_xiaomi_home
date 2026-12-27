@@ -468,3 +468,83 @@ async def test_offline_options_can_check_valid_cached_credentials(client):
     assert await client.refresh_oauth_info_async()
     client._oauth.refresh_access_token_async.assert_not_awaited()
     client._mips_cloud.connect.assert_not_called()
+
+
+async def test_new_oauth_grant_waits_for_inflight_rotation(client):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def rotate(**_):
+        entered.set()
+        await release.wait()
+        return make_token('rotated')
+
+    client._oauth.refresh_access_token_async.side_effect = rotate
+    first = asyncio.create_task(client.refresh_oauth_info_async())
+    await entered.wait()
+    new_grant = make_token('fresh-grant')
+    replace = asyncio.create_task(client.replace_oauth_info_async(new_grant))
+    await asyncio.sleep(0)
+    assert not replace.done()
+    release.set()
+    assert await first
+    assert await replace
+    assert client._test_state['auth_info'] == new_grant
+    assert client._user_config['auth_info'] == new_grant
+    client._http.update_http_header.assert_called_with(
+        access_token=new_grant['access_token'])
+    assert client._oauth.refresh_access_token_async.await_count == 1
+
+
+async def test_empty_lan_candidate_list_is_not_failure_log(client, caplog):
+    client._miot_lan.init_done = True
+    client._device_list_lan = {}
+    client._refresh_props_list = {'1|2|3': {'did': '1', 'siid': 2, 'piid': 3}}
+    client._miot_lan.get_prop_async = AsyncMock()
+    assert not await client._MIoTClient__refresh_props_from_lan()
+    client._miot_lan.get_prop_async.assert_not_awaited()
+    assert 'LAN read unresolved' not in caplog.text
+
+
+async def test_proactive_refresh_timeout_retains_valid_access(client):
+    old = make_token('old', expired=True)
+    old['expires_at'] = int(time.time()) + 600
+    client._test_state['auth_info'] = old
+    client._user_config['auth_info'] = old
+    client._cloud_auth_ready = True
+    client._oauth.refresh_access_token_async.side_effect = TimeoutError()
+    assert await client.refresh_oauth_info_async()
+    assert client._cloud_auth_ready
+    assert client._refresh_token_timer is not None
+    client._mips_cloud.disconnect.assert_not_called()
+    # Explicit rejection must not keep the previously applied access token.
+    client._auth_force_refresh = True
+    assert not await client.refresh_oauth_info_async()
+    assert not client._cloud_auth_ready
+
+
+async def test_refresh_timeout_after_actual_expiry_stops_cloud(client):
+    old = make_token('old', expired=True)
+    old['expires_at'] = int(time.time()) - 1
+    client._test_state['auth_info'] = old
+    client._user_config['auth_info'] = old
+    client._cloud_auth_ready = True
+    client._oauth.refresh_access_token_async.side_effect = TimeoutError()
+    assert not await client.refresh_oauth_info_async()
+    assert not client._cloud_auth_ready
+
+
+async def test_cloud_read_metrics_are_bounded_and_do_not_expose_payload(caplog):
+    from miot.miot_cloud import MIoTHttpClient
+    http = MIoTHttpClient('cn', 'fixture', 'secret-token', 'fixture')
+    try:
+        http._read_stats_since -= 61
+        with caplog.at_level('INFO'):
+            http._record_read('ok', 20, 3, 2)
+            http._record_read('failed', 100, 3)
+            http._record_read('suppressed')
+        assert caplog.text.count('Cloud read window:') == 1
+        assert 'secret-token' not in caplog.text
+        assert http._read_stats['failed'] == 1
+        assert http._read_stats['suppressed'] == 1
+    finally:
+        await http.deinit_async()

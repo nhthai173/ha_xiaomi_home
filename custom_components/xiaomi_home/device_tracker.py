@@ -52,6 +52,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.components.device_tracker import TrackerEntity
+from homeassistant.components.device_tracker.const import SourceType
 
 from .miot.const import DOMAIN
 from .miot.miot_device import MIoTDevice, MIoTServiceEntity, MIoTEntityData
@@ -76,6 +77,7 @@ async def async_setup_entry(
 
 class DeviceTracker(MIoTServiceEntity, TrackerEntity):
     """Tracker entities for Xiaomi Home."""
+    _attr_source_type = SourceType.GPS
     _prop_battery_level: Optional[MIoTSpecProperty]
     _prop_latitude: Optional[MIoTSpecProperty]
     _prop_longitude: Optional[MIoTSpecProperty]
@@ -101,7 +103,7 @@ class DeviceTracker(MIoTServiceEntity, TrackerEntity):
                 self._prop_area_id = prop
 
     @property
-    def battery_level(self) -> Optional[int]:
+    def _miot_battery_level(self) -> Optional[int]:
         """The battery level of the device."""
         return None if (self._prop_battery_level
                         is None) else self.get_prop_value(
@@ -120,7 +122,21 @@ class DeviceTracker(MIoTServiceEntity, TrackerEntity):
             prop=self._prop_longitude)
 
     @property
-    def location_name(self) -> Optional[str]:
+    def _miot_location_name(self) -> Optional[str]:
         """The location name of the device."""
         return None if self._prop_area_id is None else self.get_prop_value(
             prop=self._prop_area_id)
+
+    # Preserve the existing tracker state/attribute contract without relying
+    # on the HA properties removed in 2027.7.
+    @property
+    def state(self) -> Optional[str]:
+        location = self._miot_location_name
+        return location if location is not None else super().state
+
+    @property
+    def extra_state_attributes(self):
+        attrs = dict(super().extra_state_attributes or {})
+        if self._miot_battery_level is not None:
+            attrs['battery_level'] = self._miot_battery_level
+        return attrs

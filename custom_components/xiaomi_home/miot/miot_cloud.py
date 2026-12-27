@@ -199,11 +199,14 @@ class MIoTOauthClient:
         ):
             raise MIoTOauthError('invalid oauth response')
 
+        expires_in = res_obj['result']['expires_in']
+        now = time.time()
         return {
             **res_obj['result'],
-            'expires_ts': int(
-                time.time() +
-                (res_obj['result'].get('expires_in', 0)*TOKEN_EXPIRES_TS_RATIO))
+            # expires_ts is a conservative proactive refresh threshold.
+            # Keep the actual expiry separately for transient-refresh fallback.
+            'expires_ts': int(now + expires_in * TOKEN_EXPIRES_TS_RATIO),
+            'expires_at': int(now + expires_in)
         }
 
     async def get_access_token_async(self, code: str) -> dict:
@@ -279,6 +282,9 @@ class MIoTHttpClient:
         self._read_retry_at = 0.0
         self._read_retry_delay = self.READ_RETRY_MIN
         self._read_probe_in_flight = False
+        self._read_stats_since = self._main_loop.time()
+        self._read_stats = dict(ok=0, failed=0, suppressed=0, requested=0,
+                                returned=0, total_ms=0.0, max_ms=0.0)
 
         if (
             not isinstance(cloud_server, str)
@@ -761,6 +767,26 @@ class MIoTHttpClient:
             'devices': devices
         }
 
+    def _record_read(self, outcome: str, elapsed_ms: float = 0.0,
+                     requested: int = 0, returned: int = 0) -> None:
+        stats = self._read_stats
+        stats[outcome] += 1
+        stats['requested'] += requested
+        stats['returned'] += returned
+        stats['total_ms'] += elapsed_ms
+        stats['max_ms'] = max(stats['max_ms'], elapsed_ms)
+        now = self._main_loop.time()
+        if now - self._read_stats_since >= 60:
+            attempts = stats['ok'] + stats['failed']
+            _LOGGER.info(
+                'Cloud read window: seconds=%.0f ok=%d failed=%d '
+                'suppressed=%d requested=%d returned=%d mean_ms=%.0f max_ms=%.0f',
+                now - self._read_stats_since, stats['ok'], stats['failed'],
+                stats['suppressed'], stats['requested'], stats['returned'],
+                stats['total_ms'] / max(1, attempts), stats['max_ms'])
+            self._read_stats_since = now
+            self._read_stats = dict.fromkeys(stats, 0)
+
     async def get_props_async(self, params: list) -> list:
         """
         params = [{"did": "xxxx", "siid": 2, "piid": 1},
@@ -768,6 +794,7 @@ class MIoTHttpClient:
         """
         now = self._main_loop.time()
         if now < self._read_retry_at or self._read_probe_in_flight:
+            self._record_read('suppressed')
             raise MIoTHttpError('cloud property read cooling down',
                                 MIoTErrorCode.CODE_UNAVAILABLE)
         probe = self._read_retry_at > 0
@@ -781,10 +808,15 @@ class MIoTHttpClient:
                 raise MIoTHttpError('invalid response result')
             self._read_retry_at = 0
             self._read_retry_delay = self.READ_RETRY_MIN
-            _LOGGER.debug('cloud read %s props in %.0fms',
-                          len(params), (self._main_loop.time()-now)*1000)
+            _LOGGER.debug('cloud read requested=%d returned=%d elapsed_ms=%.0f',
+                          len(params), len(res_obj['result']),
+                          (self._main_loop.time()-now)*1000)
+            self._record_read('ok', (self._main_loop.time()-now)*1000,
+                              len(params), len(res_obj['result']))
             return res_obj['result']
         except (TimeoutError, aiohttp.ClientError, MIoTHttpError) as err:
+            self._record_read('failed', (self._main_loop.time()-now)*1000,
+                              len(params))
             if (not isinstance(err, MIoTHttpError)
                     or err.code == MIoTErrorCode.CODE_UNAVAILABLE):
                 self._read_retry_at = (
@@ -833,7 +865,7 @@ class MIoTHttpClient:
             # of get_prop_async, so the integration would never recover until
             # restart. Fall through with empty results so the loop below
             # drains every requested key with set_result(None).
-            _LOGGER.error('get prop batch failed, %s', err)
+            _LOGGER.debug('get prop batch failed: %s', type(err).__name__)
             results = []
 
         for result in results if isinstance(results, list) else []:

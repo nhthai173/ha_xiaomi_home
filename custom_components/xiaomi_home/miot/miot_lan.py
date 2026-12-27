@@ -1101,11 +1101,11 @@ class MIoTLan:
             if did not in self._lan_devices:
                 if 'token' not in info:
                     _LOGGER.error(
-                        'token not found, %s, %s', did, info)
+                        'LAN device missing token')
                     continue
                 if len(info['token']) != 32:
                     _LOGGER.error(
-                        'invalid device token, %s, %s', did, info)
+                        'LAN device invalid token')
                     continue
                 self._lan_devices[did] = _MIoTLanDevice(
                     manager=self, did=did, token=info['token'],

@@ -66,7 +66,7 @@ from .const import (
     MIHOME_CERT_EXPIRE_MARGIN, NETWORK_REFRESH_INTERVAL,
     OAUTH2_CLIENT_ID, SUPPORT_CENTRAL_GATEWAY_CTRL,
     DEFAULT_COVER_DEAD_ZONE_WIDTH)
-from .miot_cloud import MIoTHttpClient, MIoTOauthClient
+from .miot_cloud import MIoTHttpClient, MIoTOauthClient, TOKEN_EXPIRES_TS_RATIO
 from .miot_error import MIoTClientError, MIoTErrorCode, MIoTOauthError
 from .miot_mips import (
     MIoTDeviceState, MipsCloudClient, MipsDeviceState,
@@ -239,6 +239,7 @@ class MIoTClient:
         self._mips_local_state_changed_timers = {}
         self._refresh_token_timer = None
         self._auth_task: Optional[asyncio.Task] = None
+        self._auth_lock = asyncio.Lock()
         self._auth_retry_delay = AUTH_RETRY_MIN
         self._last_token_rotation = None
         self._auth_force_refresh = False
@@ -576,7 +577,29 @@ class MIoTClient:
                 self.__refresh_oauth_once_async())
         return await asyncio.shield(self._auth_task)
 
+    async def replace_oauth_info_async(self, auth_info: dict) -> bool:
+        """Persist a new grant without racing an in-flight token rotation."""
+        async with self._auth_lock:
+            if self._closing:
+                return False
+            if not await self._storage.update_user_config_async(
+                    uid=self._uid, cloud_server=self._cloud_server,
+                    config={'auth_info': auth_info}):
+                return False
+            self._auth_pending = None
+            self._auth_pending_source = None
+            self._auth_force_refresh = False
+            self._auth_rejected_token = None
+            self._cloud_auth_ready = False
+        # Let the normal refresh path apply HTTP/MQTT headers and reconnect.
+        await self.refresh_oauth_info_async()
+        return True  # the new grant was durably persisted
+
     async def __refresh_oauth_once_async(self) -> bool:
+        async with self._auth_lock:
+            return await self.__refresh_oauth_locked_async()
+
+    async def __refresh_oauth_locked_async(self) -> bool:
         if self._closing:
             return False
         if self._refresh_token_timer:
@@ -680,12 +703,37 @@ class MIoTClient:
                                         random.uniform(1, 1.25)))
                 self._auth_retry_delay = min(
                     AUTH_RETRY_MAX, self._auth_retry_delay * 2)
+                # A proactive refresh timeout is not proof that the current
+                # access token has expired. Keep an already-applied, still
+                # valid token usable until the next retry; never do this after
+                # a 401, revoked grant or uncertain completed rotation.
+                if isinstance(auth_info, dict) and isinstance(
+                        auth_info.get('expires_ts'), (int, float)):
+                    expires_at = auth_info.get('expires_at')
+                    if not isinstance(expires_at, (int, float)):
+                        # Older persisted grants used the same 0.7 threshold.
+                        expires_in = auth_info.get('expires_in', 0)
+                        expires_at = auth_info['expires_ts'] + (
+                            expires_in * (1 - TOKEN_EXPIRES_TS_RATIO)
+                            if isinstance(expires_in, (int, float)) else 0)
+                    remaining = expires_at - time.time()
+                    self._cloud_auth_ready = (
+                        not recovering and not self._auth_force_refresh
+                        and self._auth_pending is None
+                        and self._auth_rejected_token is None
+                        and self._network.network_status
+                        and remaining > 60
+                        and auth_info == self._user_config.get('auth_info'))
+                    if self._cloud_auth_ready:
+                        delay = min(delay, max(1, int(remaining - 60)))
                 if self._network.network_status:
                     self.__request_refresh_auth_info(delay)
                 # Do not include credentials, request URL or response body.
-                _LOGGER.warning('OAuth refresh failed (%s, %s); retry in %ss',
-                                self._cloud_server, type(err).__name__, delay)
-            return False
+                _LOGGER.warning(
+                    'OAuth refresh failed (%s, %s); retry in %ss; '
+                    'existing_access_usable=%s', self._cloud_server,
+                    type(err).__name__, delay, self._cloud_auth_ready)
+            return self._cloud_auth_ready
 
     async def __refresh_auth_timer_async(self) -> None:
         recovering = not self._cloud_auth_ready
@@ -714,7 +762,7 @@ class MIoTClient:
                 crt_str = await self.miot_http.get_central_cert_async(csr_str)
                 if not await self._cert.update_user_cert_async(cert=crt_str):
                     raise MIoTClientError('update user cert error')
-                _LOGGER.info('update_user_cert_async, %s', crt_str)
+                _LOGGER.info('User certificate updated')
                 # Create cert update task
                 refresh_time = (
                     await self._cert.user_cert_remaining_time_async() -
@@ -1163,7 +1211,7 @@ class MIoTClient:
         self, group_id: str, state: MipsServiceState, data: dict
     ) -> None:
         _LOGGER.info(
-            'mips service state changed, %s, %s, %s', group_id, state, data)
+            'Local gateway service state changed: %s', state)
 
         mips = self._mips_local.get(group_id, None)
         if mips:
@@ -1311,7 +1359,7 @@ class MIoTClient:
                     await self._miot_lan.get_dev_list_async()).items():
                 await self.__on_lan_device_state_changed(
                     did=did, state=info, ctx=None)
-            _LOGGER.info('lan device list, %s', self._device_list_lan)
+            _LOGGER.info('LAN inventory: %d devices', len(self._device_list_lan))
             self._miot_lan.update_devices(devices={
                 did: {
                     'token': info['token'],
@@ -1349,7 +1397,7 @@ class MIoTClient:
     def __on_cloud_device_state_changed(
         self, did: str, state: MIoTDeviceState, ctx: Any
     ) -> None:
-        _LOGGER.info('cloud device state changed, %s, %s', did, state)
+        _LOGGER.debug('cloud device state changed, %s, %s', did, state)
         cloud_device = self._device_list_cloud.get(did, None)
         if not cloud_device:
             return
@@ -1407,7 +1455,7 @@ class MIoTClient:
     async def __on_lan_device_state_changed(
         self, did: str, state: dict, ctx: Any
     ) -> None:
-        _LOGGER.info('lan device state changed, %s, %s', did, state)
+        _LOGGER.debug('lan device state changed, %s, %s', did, state)
         lan_state_new: bool = state.get('online', False)
         lan_sub_new: bool = state.get('push_available', False)
         self._device_list_lan.setdefault(did, {})
@@ -1450,7 +1498,7 @@ class MIoTClient:
             for sub in subs:
                 sub.handler(params, sub.handler_ctx)
         except Exception as err:  # pylint: disable=broad-exception-caught
-            _LOGGER.error('on prop msg error, %s, %s', params, err)
+            _LOGGER.error('Property callback error: %s', type(err).__name__)
 
     @final
     def __on_event_msg(self, params: dict, ctx: Any) -> None:
@@ -1460,7 +1508,7 @@ class MIoTClient:
             for sub in subs:
                 sub.handler(params, sub.handler_ctx)
         except Exception as err:  # pylint: disable=broad-exception-caught
-            _LOGGER.error('on event msg error, %s, %s', params, err)
+            _LOGGER.error('Event callback error: %s', type(err).__name__)
 
     @final
     def __check_device_state(
@@ -1886,6 +1934,8 @@ class MIoTClient:
                 'fut': mips_gw.get_prop_async(
                     did=did, siid=params['siid'], piid=params['piid'],
                     timeout_ms=6000)}
+        if not request_list:
+            return False
         results = await asyncio.gather(
             *[v['fut'] for v in request_list.values()], return_exceptions=True)
         for (did, param), result in zip(request_list.items(), results):
@@ -1907,7 +1957,7 @@ class MIoTClient:
         if succeed_once:
             return True
         _LOGGER.info(
-            'refresh props failed, gw, %s', list(request_list.keys()))
+            'Gateway read unresolved for %d devices', len(request_list))
         return False
 
     @final
@@ -1936,6 +1986,8 @@ class MIoTClient:
                 'fut': self._miot_lan.get_prop_async(
                     did=did, siid=params['siid'], piid=params['piid'],
                     timeout_ms=6000)}
+        if not request_list:
+            return False
         results = await asyncio.gather(
             *[v['fut'] for v in request_list.values()], return_exceptions=True)
         for (did, param), result in zip(request_list.items(), results):
@@ -1957,7 +2009,7 @@ class MIoTClient:
         if succeed_once:
             return True
         _LOGGER.info(
-            'refresh props failed, lan, %s', list(request_list.keys()))
+            'LAN read unresolved for %d devices', len(request_list))
         return False
 
     @final
@@ -2230,6 +2282,6 @@ async def get_miot_instance_async(
     )
     miot_client.persistent_notify = persistent_notify
     hass.data[DOMAIN]['miot_clients'].setdefault(entry_id, miot_client)
-    _LOGGER.info('new miot_client instance, %s, %s', entry_id, entry_data)
+    _LOGGER.info('New MIoT client initialized (%s)', entry_data['cloud_server'])
     await miot_client.init_async()
     return miot_client
