@@ -128,3 +128,28 @@ The fault-injection tests run locally with synthetic transports. A live
 upstream-versus-fork latency/availability A/B and 24–48 hour soak remain
 required before production rollout. The existing production instance has
 not been changed by this revision.
+
+## Third pass: coordinate the bulk refresh queue with the read breaker
+
+During the local CN soak, a real property-read timeout was followed three
+seconds later by an HTTP-client error. The source explains why this can
+happen: the queue retried every 3 seconds while the transport breaker started
+with a 5-second cooldown (doubling to a maximum of 60 seconds). A suppressed
+request was counted exactly like a failed upstream request; repeated early
+wakes could exhaust the budget without making a network request. The live
+log alone does not prove the second error was a breaker deferral.
+
+The scheduler now distinguishes a typed breaker deferral from a real attempt,
+retains pending properties, tries eligible local routes, and waits at least
+the remaining cooldown before attempting the next bulk read. While another
+caller owns a half-open probe it waits at least 3 seconds instead of spinning.
+The original budget (one initial attempt plus three retries) still applies
+to failed attempts; no changes to write/replay behavior.
+
+Three offline regressions cover repeated timeouts (5/10/20-second cooldowns),
+an early wake without losing queued work or retry budget, local fallback
+during another caller's half-open probe, and the bounded failure budget.
+Two tests failed on the preceding revision and all three pass with this fix.
+Total: 46 CI-marked tests, 10 format checks and 6 native HA smoke tests pass.
+This establishes scheduler recovery under synthetic faults, not guaranteed
+recovery during a real Xiaomi regional outage.

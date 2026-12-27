@@ -64,7 +64,8 @@ from .const import (
     INTEGRATION_VERSION,
     MIHOME_HTTP_API_TIMEOUT,
     OAUTH2_AUTH_URL)
-from .miot_error import MIoTErrorCode, MIoTHttpError, MIoTOauthError
+from .miot_error import (
+    MIoTErrorCode, MIoTHttpError, MIoTOauthError, MIoTReadDeferredError)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -787,6 +788,11 @@ class MIoTHttpClient:
             self._read_stats_since = now
             self._read_stats = dict.fromkeys(stats, 0)
 
+    @property
+    def read_retry_after(self) -> float:
+        """Remaining circuit-breaker cooldown in monotonic seconds."""
+        return max(0.0, self._read_retry_at - self._main_loop.time())
+
     async def get_props_async(self, params: list) -> list:
         """
         params = [{"did": "xxxx", "siid": 2, "piid": 1},
@@ -795,8 +801,8 @@ class MIoTHttpClient:
         now = self._main_loop.time()
         if now < self._read_retry_at or self._read_probe_in_flight:
             self._record_read('suppressed')
-            raise MIoTHttpError('cloud property read cooling down',
-                                MIoTErrorCode.CODE_UNAVAILABLE)
+            raise MIoTReadDeferredError('cloud property read cooling down',
+                                        MIoTErrorCode.CODE_UNAVAILABLE)
         probe = self._read_retry_at > 0
         if probe:
             self._read_probe_in_flight = True

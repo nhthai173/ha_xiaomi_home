@@ -67,7 +67,8 @@ from .const import (
     OAUTH2_CLIENT_ID, SUPPORT_CENTRAL_GATEWAY_CTRL,
     DEFAULT_COVER_DEAD_ZONE_WIDTH)
 from .miot_cloud import MIoTHttpClient, MIoTOauthClient, TOKEN_EXPIRES_TS_RATIO
-from .miot_error import MIoTClientError, MIoTErrorCode, MIoTOauthError
+from .miot_error import (
+    MIoTClientError, MIoTErrorCode, MIoTOauthError, MIoTReadDeferredError)
 from .miot_mips import (
     MIoTDeviceState, MipsCloudClient, MipsDeviceState,
     MipsLocalClient)
@@ -1894,11 +1895,13 @@ class MIoTClient:
                                   len(request_list))
             return True
         except Exception as err:  # pylint:disable=broad-exception-caught
-            _LOGGER.error(
-                'refresh props error, cloud, %s', type(err).__name__)
-            # Add failed request back to the list
+            # Preserve queued work, including reads deferred by our breaker.
             for key, params in request_list.items():
                 self._refresh_props_list.setdefault(key, params)
+            if isinstance(err, MIoTReadDeferredError):
+                raise
+            _LOGGER.error(
+                'refresh props error, cloud, %s', type(err).__name__)
             return False
 
     @final
@@ -2014,37 +2017,55 @@ class MIoTClient:
 
     @final
     async def __refresh_props_handler(self) -> None:
-        if not self._refresh_props_list:
+        if self._closing or not self._refresh_props_list:
+            self._refresh_props_timer = None
             return
-        # Cloud, Central hub gateway, Lan control
-        if (
-            await self.__refresh_props_from_cloud()
-            or await self.__refresh_props_from_gw()
-            or await self.__refresh_props_from_lan()
-        ):
+        # A circuit-breaker deferral is not a failed transport attempt.
+        deferred = False
+        try:
+            succeeded = await self.__refresh_props_from_cloud()
+        except MIoTReadDeferredError:
+            deferred = True
+            succeeded = False
+        if not succeeded:
+            succeeded = (await self.__refresh_props_from_gw()
+                         or await self.__refresh_props_from_lan())
+
+        if self._closing or not self._refresh_props_list:
+            self._refresh_props_list.clear()
             self._refresh_props_retry_count = 0
-            if self._refresh_props_list:
-                self._refresh_props_timer = self._main_loop.call_later(
-                    REFRESH_PROPS_DELAY, lambda: self._main_loop.create_task(
-                        self.__refresh_props_handler()))
-            else:
-                self._refresh_props_timer = None
+            self._refresh_props_timer = None
             return
 
-        # Try three times, and if it fails three times, empty the list.
-        if self._refresh_props_retry_count >= 3:
-            self._refresh_props_list = {}
+        cooldown = (self._http.read_retry_after
+                    if self._cloud_auth_ready and self._network.network_status
+                    else 0.0)
+        if succeeded:
             self._refresh_props_retry_count = 0
-            if self._refresh_props_timer:
-                self._refresh_props_timer.cancel()
+            delay = max(REFRESH_PROPS_DELAY, cooldown)
+            if deferred:
+                delay = max(delay, REFRESH_PROPS_RETRY_DELAY)
+        elif deferred:
+            # The breaker may be waiting for another caller's half-open probe.
+            # Keep the queue and budget intact, without spinning on that probe.
+            delay = max(REFRESH_PROPS_RETRY_DELAY, cooldown)
+            _LOGGER.debug('refresh props deferred, retry in %.1fs', delay)
+        else:
+            # Preserve the existing bounded budget of three retries.
+            if self._refresh_props_retry_count >= 3:
+                self._refresh_props_list.clear()
+                self._refresh_props_retry_count = 0
                 self._refresh_props_timer = None
-            _LOGGER.info('refresh props failed, retry count exceed')
-            return
-        self._refresh_props_retry_count += 1
-        _LOGGER.info(
-            'refresh props failed, retry, %s', self._refresh_props_retry_count)
+                _LOGGER.info('refresh props failed, retry count exceed')
+                return
+            self._refresh_props_retry_count += 1
+            delay = max(REFRESH_PROPS_RETRY_DELAY, cooldown)
+            _LOGGER.info(
+                'refresh props failed, retry %s in %.1fs',
+                self._refresh_props_retry_count, delay)
+
         self._refresh_props_timer = self._main_loop.call_later(
-            REFRESH_PROPS_RETRY_DELAY, lambda: self._main_loop.create_task(
+            delay, lambda: self._main_loop.create_task(
                 self.__refresh_props_handler()))
 
     @final

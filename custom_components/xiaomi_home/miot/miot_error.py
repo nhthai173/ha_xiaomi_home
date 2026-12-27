@@ -106,6 +106,10 @@ class MIoTHttpError(MIoTError):
     ...
 
 
+class MIoTReadDeferredError(MIoTHttpError):
+    """A local circuit breaker deferred a read; no HTTP request was made."""
+
+
 class MIoTMipsError(MIoTError):
     ...
 

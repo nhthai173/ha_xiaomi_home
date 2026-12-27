@@ -53,7 +53,7 @@ async def client(client_module):
     c._main_loop.call_later = Mock(side_effect=lambda *_: Mock())
     c._oauth = Mock()
     c._oauth.refresh_access_token_async = AsyncMock(return_value=make_token('new'))
-    c._http = Mock()
+    c._http = Mock(read_retry_after=0.0)
     c._mips_cloud = Mock(mips_state=False)
     c._user_config = dict(state)
     c._i18n = Mock()
@@ -546,5 +546,88 @@ async def test_cloud_read_metrics_are_bounded_and_do_not_expose_payload(caplog):
         assert 'secret-token' not in caplog.text
         assert http._read_stats['failed'] == 1
         assert http._read_stats['suppressed'] == 1
+    finally:
+        await http.deinit_async()
+
+
+async def test_refresh_waits_for_breaker_and_recovers_pending_properties(client):
+    from miot.miot_cloud import MIoTHttpClient
+    http = MIoTHttpClient('cn', 'app', 'fake-token', 'uuid')
+    client._http = http
+    client._cloud_auth_ready = True
+    pending = {'1|2|3': {'did': '1', 'siid': 2, 'piid': 3}}
+    client._refresh_props_list = dict(pending)
+    client._MIoTClient__on_prop_msg = Mock()
+    handler = client._MIoTClient__refresh_props_handler
+    request = AsyncMock(side_effect=[TimeoutError(), TimeoutError(),
+                                      TimeoutError(), {'result': [
+        {'did': '1', 'siid': 2, 'piid': 3, 'value': False}]}])
+    http._MIoTHttpClient__mihome_api_post_async = request
+    try:
+        for attempts, cooldown in enumerate((5, 10, 20), 1):
+            await handler()
+            assert request.await_count == attempts
+            assert client._refresh_props_retry_count == attempts
+            assert client._refresh_props_list == pending
+            delay, _ = client._main_loop.call_later.call_args.args
+            assert cooldown - 0.1 <= delay <= cooldown
+            # Even an early wake must not consume a real retry.
+            await handler()
+            assert request.await_count == attempts
+            assert client._refresh_props_retry_count == attempts
+            assert client._refresh_props_list == pending
+            http._read_retry_at = http._main_loop.time() - 1
+        await handler()
+        assert request.await_count == 4
+        assert client._refresh_props_list == {}
+        assert client._refresh_props_retry_count == 0
+        assert client._refresh_props_timer is None
+        assert client._MIoTClient__on_prop_msg.call_args.kwargs['params']['value'] is False
+    finally:
+        await http.deinit_async()
+
+
+async def test_refresh_deferred_while_half_open_probe_uses_local_route(client):
+    from miot.miot_cloud import MIoTHttpClient
+    http = MIoTHttpClient('cn', 'app', 'fake-token', 'uuid')
+    client._http = http
+    client._cloud_auth_ready = True
+    client._miot_lan.init_done = True
+    client._device_list_lan = {'1': {'online': True}}
+    client._miot_lan.get_prop_async = AsyncMock(return_value=0)
+    client._MIoTClient__on_prop_msg = Mock()
+    client._refresh_props_list = {
+        '1|2|3': {'did': '1', 'siid': 2, 'piid': 3},
+        '2|2|3': {'did': '2', 'siid': 2, 'piid': 3}}
+    http._read_probe_in_flight = True
+    http._MIoTHttpClient__mihome_api_post_async = AsyncMock()
+    try:
+        await client._MIoTClient__refresh_props_handler()
+        http._MIoTHttpClient__mihome_api_post_async.assert_not_awaited()
+        client._miot_lan.get_prop_async.assert_awaited_once()
+        assert set(client._refresh_props_list) == {'2|2|3'}
+        assert client._refresh_props_retry_count == 0
+        delay, _ = client._main_loop.call_later.call_args.args
+        assert delay >= 3
+    finally:
+        await http.deinit_async()
+
+
+async def test_refresh_retry_budget_still_bounded_for_real_failures(client):
+    from miot.miot_cloud import MIoTHttpClient
+    http = MIoTHttpClient('cn', 'app', 'fake-token', 'uuid')
+    client._http = http
+    client._cloud_auth_ready = True
+    client._refresh_props_list = {'1|2|3': {'did': '1', 'siid': 2, 'piid': 3}}
+    request = AsyncMock(side_effect=TimeoutError())
+    http._MIoTHttpClient__mihome_api_post_async = request
+    try:
+        for _ in range(4):
+            await client._MIoTClient__refresh_props_handler()
+            http._read_retry_at = http._main_loop.time() - 1
+        assert request.await_count == 4
+        assert client._refresh_props_list == {}
+        assert client._refresh_props_retry_count == 0
+        assert client._refresh_props_timer is None
     finally:
         await http.deinit_async()
