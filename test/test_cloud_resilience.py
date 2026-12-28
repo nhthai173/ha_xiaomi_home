@@ -696,14 +696,16 @@ async def test_oauth_accepts_string_success_code():
         await oauth.deinit_async()
 
 
-async def test_oauth_endpoint_diagnostics_and_forced_consent():
+async def test_oauth_endpoint_diagnostics_and_authorize_url():
     from miot.miot_cloud import MIoTOauthClient
     from miot.miot_error import MIoTOauthError
     from urllib.parse import parse_qs, urlsplit
     oauth = MIoTOauthClient('123','http://localhost','cn','uuid')
     try:
-        auth_url = oauth.gen_auth_url(skip_confirm=False)
-        assert parse_qs(urlsplit(auth_url).query)['skip_confirm'] == ['false']
+        # Same as upstream v0.5.0; other values broke the code exchange.
+        query = parse_qs(urlsplit(oauth.gen_auth_url()).query)
+        assert query['state'] == [oauth.state]
+        assert query['skip_confirm'] == ['False']
         transport = Mock(get_extra_info=Mock(return_value=('192.0.2.1',443)))
         oauth._session.get = AsyncMock(return_value=SimpleNamespace(
             status=200, text=AsyncMock(return_value=json.dumps(

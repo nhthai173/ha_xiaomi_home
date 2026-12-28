@@ -161,8 +161,7 @@ class MIoTOauthClient:
             params['state'] = state
         if scope:
             params['scope'] = ' '.join(scope).strip()
-        if skip_confirm is not None:
-            params['skip_confirm'] = str(skip_confirm).lower()
+        params['skip_confirm'] = skip_confirm
         encoded_params = urlencode(params)
 
         return f'{OAUTH2_AUTH_URL}?{encoded_params}'

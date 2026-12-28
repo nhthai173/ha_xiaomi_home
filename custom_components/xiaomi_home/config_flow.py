@@ -448,13 +448,13 @@ class XiaomiMihomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self._miot_oauth = miot_oauth
                 if self.hass.data[DOMAIN][self._virtual_did].get('oauth_owner') not in (None, self):
                     raise AbortFlow('already_in_progress')
-                oauth_state = secrets.token_urlsafe(32)
+                # Xiaomi rejects the code exchange (-6) unless the authorize URL
+                # carries the client's own device-bound state.
                 self._cc_oauth_auth_url = miot_oauth.gen_auth_url(
-                    redirect_url=self._oauth_redirect_url_full,
-                    state=oauth_state)
+                    redirect_url=self._oauth_redirect_url_full)
                 self.hass.data[DOMAIN][self._virtual_did]['oauth_owner'] = self
                 self.hass.data[DOMAIN][self._virtual_did]['oauth_state'] = (
-                    oauth_state)
+                    miot_oauth.state)
                 self.hass.data[DOMAIN][self._virtual_did]['i18n'] = (
                     self._miot_i18n)
                 _LOGGER.debug('OAuth authorization started')
@@ -1238,12 +1238,10 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     loop=self._main_loop)
                 if self.hass.data[DOMAIN][self._virtual_did].get('oauth_owner') not in (None, self):
                     raise AbortFlow('already_in_progress')
-                oauth_state = secrets.token_urlsafe(32)
-                self._cc_oauth_auth_url = self._reauth_oauth.gen_auth_url(
-                    state=oauth_state, skip_confirm=False)
+                self._cc_oauth_auth_url = self._reauth_oauth.gen_auth_url()
                 self.hass.data[DOMAIN][self._virtual_did]['oauth_owner'] = self
                 self.hass.data[DOMAIN][self._virtual_did]['oauth_state'] = (
-                    oauth_state)
+                    self._reauth_oauth.state)
                 self.hass.data[DOMAIN][self._virtual_did]['i18n'] = (
                     self._miot_i18n)
                 _LOGGER.debug('OAuth authorization started')

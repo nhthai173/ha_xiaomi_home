@@ -206,3 +206,15 @@ Added tests for safe endpoint diagnostics, explicit consent, account mismatch
 and serialized grant replacement. Real authorization has to be attempted
 again by the account owner; a CDN-related error is not fixed merely by
 logging it.
+
+## Sixth pass: restore the upstream authorize URL
+
+A side-by-side login on 28 December (HA 2026.10.1, China region) succeeded
+with upstream v0.5.0 and failed on this branch with HTTP 200 / provider code
+-6 at the code exchange. The token requests were identical; only the
+authorize URL differed. Both flows again send the client's device-bound
+`state` and the upstream `skip_confirm` form. This replaces the random state
+and explicit consent described above. The two changes were reverted
+together, so which of them Xiaomi rejects is not established.
+
+A login with the fixed branch (same setup) then succeeded.
